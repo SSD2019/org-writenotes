@@ -879,6 +879,20 @@ generates an `:ID:' property if one is not already present."
           (format "file:%s::id:%s" file id)
         (format "file:%s::line:%d" file line)))))
 
+(defun org-writenotes--locate-id-globally (id)
+  "Find the Org entry with :ID: ID in any known file.  Return `(buffer . marker)' or nil."
+  (when (fboundp 'org-id-find)
+    (when-let* ((hit (ignore-errors (org-id-find id)))
+                (file (car hit))
+                ((file-exists-p file)))
+      (let ((buf (find-file-noselect file)))
+        (with-current-buffer buf
+          (save-restriction
+            (widen)
+            (save-excursion
+              (goto-char (cdr hit))
+              (cons buf (point-marker)))))))))
+
 (defun org-writenotes--locate-node (node-id)
   "Find the buffer and point for NODE-ID.  Return `(buffer . marker)' or nil."
   (let ((target-id (if (and node-id
@@ -897,9 +911,11 @@ generates an `:ID:' property if one is not already present."
               (cond
                ((string= kind "id:")
                 (let ((pos (org-find-entry-with-id val)))
-                  (when pos
-                    (goto-char pos)
-                    (cons buf (point-marker)))))
+                  (if pos
+                      (progn (goto-char pos)
+                             (cons buf (point-marker)))
+                    ;; Not in FILE any more: the heading was refiled elsewhere.
+                    (org-writenotes--locate-id-globally val))))
                ((string= kind "line:")
                 (goto-char (point-min))
                 (forward-line (max 0 (1- (string-to-number val))))
@@ -3318,6 +3334,41 @@ When VERBOSE is non-nil, report the outcome."
         (insert "\n"))
       (read-only-mode 1))
     (pop-to-buffer buf)))
+
+(defun org-writenotes--refile-advice (orig-fun &rest args)
+  "Keep the tablet's active node in sync when ORIG-FUN (`org-refile') moves it.
+A refile changes the node id (file and/or line), so pending sketch commits
+from the tablet would otherwise be resolved against the previous location.
+The heading is given a stable :ID: before the move and the new id is pushed after."
+  (let ((src-id (and org-writenotes--clients
+                     (derived-mode-p 'org-mode)
+                     org-writenotes--active-node-id
+                     (ignore-errors
+                       (save-excursion
+                         (org-back-to-heading t)
+                         (let ((id (org-writenotes--node-id-at-point t)))
+                           (and (equal id org-writenotes--active-node-id) id)))))))
+    (prog1 (apply orig-fun args)
+      (when (and src-id (not (car args)))
+        (ignore-errors
+          (when (and (fboundp 'bookmark-get-bookmark)
+                     (bookmark-get-bookmark "org-refile-last-stored" 'noerror))
+            (let* ((rec (bookmark-get-bookmark "org-refile-last-stored"))
+                   (file (bookmark-get-filename rec))
+                   (pos (bookmark-get-position rec)))
+              (with-current-buffer (find-file-noselect file)
+                (save-excursion
+                  (save-restriction
+                    (widen)
+                    (goto-char pos)
+                    (org-back-to-heading t)
+                    (let ((nid (org-writenotes--node-id-at-point t)))
+                      (setq org-writenotes--active-node-id nid
+                            org-writenotes--last-followed-node nid)
+                      (org-writenotes--broadcast-notification
+                       "emacs.focusNode" (org-writenotes--parse-subtree-at-point)))))))))))))
+
+(advice-add 'org-refile :around #'org-writenotes--refile-advice)
 
 ;;;###autoload
 (defun org-writenotes-push-node ()
