@@ -1878,8 +1878,13 @@ Supports:
       (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-clock-in (params)
-  "Start `org-clock-in' on the Org node specified by PARAMS."
+  "Start `org-clock-in' on the Org node specified by PARAMS.
+If PARAMS includes a non-empty `effort' string, set the `Effort'
+property first.  `org-clock-in-prepare-hook' is suppressed so remote
+clock-ins from companion apps do not block desktop Emacs on
+interactive minibuffer prompts."
   (let* ((node-id (alist-get 'nodeId params))
+         (effort (alist-get 'effort params))
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
@@ -1887,9 +1892,12 @@ Supports:
       (save-excursion
         (goto-char (cdr loc))
         (org-back-to-heading t)
+        (when (and (stringp effort) (not (string-empty-p (string-trim effort))))
+          (org-entry-put (point) "Effort" (string-trim effort)))
         (ignore-errors
           (require 'org-clock)
-          (org-clock-in))
+          (let ((org-clock-in-prepare-hook nil))
+            (org-clock-in)))
         (save-buffer))
       (goto-char (cdr loc))
       (org-writenotes--parse-subtree-at-point))))
