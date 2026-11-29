@@ -59,7 +59,7 @@
           (with-temp-buffer
             (set-buffer-multibyte nil)
             (insert (if (multibyte-string-p raw-bytes)
-                        (encode-coding-string raw-bytes 'raw-text)
+                        (encode-coding-string raw-bytes 'utf-8)
                       raw-bytes))
             (write-region (point-min) (point-max) tmp nil 'silent))
           (rename-file tmp filepath t))
@@ -108,12 +108,18 @@ If FORCE is non-nil, create a snapshot regardless of interval."
 (defun org-writenotes--file-etag (abs-path)
   "Return sha1 of raw bytes at ABS-PATH, or nil if missing."
   (when (file-exists-p abs-path)
-    (secure-hash 'sha1 (org-writenotes--read-raw-bytes abs-path))))
+    (let* ((abs (expand-file-name abs-path))
+           (cached (org-writenotes--svgz-cache-get abs)))
+      (or (and cached (nth 3 cached))
+          (secure-hash 'sha1 (org-writenotes--read-raw-bytes abs))))))
 
 (defun org-writenotes--resolve-sketch-path (params)
   "Resolve absolute sketch path from nodeId/fileName in PARAMS."
   (let* ((loc (org-writenotes--locate-node (alist-get 'nodeId params)))
-         (org-file (when loc (buffer-file-name (car loc)))))
+         (org-file (unwind-protect
+                       (when loc (buffer-file-name (car loc)))
+                     (org-writenotes--release-loc loc)))
+         (org-writenotes--resolve-image-dir-no-create t))
     (expand-file-name (file-name-nondirectory (alist-get 'fileName params))
                       (org-writenotes--resolve-image-dir org-file))))
 
@@ -152,7 +158,7 @@ If FORCE is non-nil, create a snapshot regardless of interval."
         (base (file-name-nondirectory (file-name-sans-extension abs))))
     (when (file-directory-p dir)
       (sort (directory-files
-             dir t (concat "\\`" (regexp-quote base) "\\.conflict-[0-9T]+\\.svgz\\'"))
+             dir t (concat "\\`" (regexp-quote base) "\\.conflict-[0-9T-]+\\.svgz\\'"))
             #'string>))))
 
 (defun org-writenotes--conflict-copy-path (abs params)
@@ -262,7 +268,7 @@ PARAMS is the RPC parameter alist."
            (not (equal base-etag disk-etag))
            (not (equal pushed-etag disk-etag)))
       (let ((conflict (format "%s.conflict-%s.svgz" (file-name-sans-extension abs)
-                              (format-time-string "%Y%m%dT%H%M%S"))))
+                              (format-time-string "%Y%m%dT%H%M%S-%3N"))))
         (org-writenotes--write-raw-bytes conflict new-bytes)
         (message "org-writenotes: conflict on %s, tablet copy saved as %s"
                  (file-name-nondirectory abs) (file-name-nondirectory conflict))
@@ -304,44 +310,53 @@ PROC is the client process and MSG-TEXT the raw message."
          (extra (assoc method org-writenotes--extra-rpc-methods)))
     (cond
      ((and extra (not (process-get proc :authed)))
-      (org-writenotes--ws-send-json
-       proc `(:jsonrpc "2.0" :id ,id
-              :error (:code -32001 :message "Not authenticated: send session.hello first"))))
+      (when id
+        (org-writenotes--ws-send-json
+         proc `(:jsonrpc "2.0" :id ,id
+                :error (:code -32001 :message "Not authenticated: send session.hello first")))))
      (extra
       (let ((org-writenotes--in-rpc-client proc)
             (param-node (and (listp params) (alist-get 'nodeId params))))
         (when (and (processp proc) (stringp param-node))
           (process-put proc 'active-node param-node))
-        (org-writenotes--ws-send-json
-         proc
-         (condition-case err
-             `(:jsonrpc "2.0" :id ,id :result ,(funcall (cdr extra) params))
-           (error `(:jsonrpc "2.0" :id ,id
-                    :error (:code -32603 :message ,(error-message-string err))))))))
+        (condition-case err
+            (let ((res (funcall (cdr extra) params)))
+              (when id
+                (org-writenotes--ws-send-json
+                 proc `(:jsonrpc "2.0" :id ,id :result ,res))))
+          (error
+           (when id
+             (org-writenotes--ws-send-json
+              proc `(:jsonrpc "2.0" :id ,id
+                     :error (:code -32603 :message ,(error-message-string err)))))))))
      ((equal method "session.hello")
       (if (>= (or (process-get proc 'auth-failures) 0) org-writenotes-max-auth-failures)
           (progn
-            (org-writenotes--ws-send-json
-             proc `(:jsonrpc "2.0" :id ,id
-                    :error (:code -32001 :message "Too many failed authentication attempts")))
-            (delete-process proc))
-        (process-put proc 'client-protocol (alist-get 'protocolVersion params))
+            (when id
+              (org-writenotes--ws-send-json
+               proc `(:jsonrpc "2.0" :id ,id
+                      :error (:code -32001 :message "Too many failed authentication attempts"))))
+            (when (processp proc)
+              (delete-process proc)))
+        (when (processp proc)
+          (process-put proc 'client-protocol (alist-get 'protocolVersion params)))
         (cl-letf* ((send (symbol-function 'org-writenotes--ws-send-json))
                    ((symbol-function 'org-writenotes--ws-send-json)
                     (lambda (p payload)
                       (let ((res (plist-get payload :result)))
-                        (cond
-                         (res
+                        (when res
                           (setq payload
                                 (plist-put payload :result
                                            (append res
                                                    `(:protocolVersion ,org-writenotes-protocol-version
-                                                     :capabilities ,org-writenotes--capabilities)))))
-                         ((plist-get payload :error)
-                          (process-put p 'auth-failures
-                                       (1+ (or (process-get p 'auth-failures) 0))))))
+                                                     :capabilities ,org-writenotes--capabilities))))))
                       (funcall send p payload))))
-          (funcall orig proc msg-text))))
+          (funcall orig proc msg-text))
+        (when (and (processp proc) (not (process-get proc :authed)))
+          (let ((fails (1+ (or (process-get proc 'auth-failures) 0))))
+            (process-put proc 'auth-failures fails)
+            (when (>= fails org-writenotes-max-auth-failures)
+              (delete-process proc))))))
      (t (funcall orig proc msg-text)))))
 
 (advice-add 'org-writenotes--dispatch-rpc :around
@@ -415,17 +430,21 @@ A link is repaired when exactly one file with the same basename exists."
                        (org-writenotes--locate-node org-writenotes--active-node-id)))))
     (unless loc
       (user-error "No Org node found at point or active on tablet"))
-    (with-current-buffer (car loc)
-      (save-excursion
-        (goto-char (cdr loc))
-        (org-back-to-heading t)
-        (org-toggle-tag org-writenotes-drill-tag 'on)
-        (org-set-property "DRILL_CARD_TYPE" "simple")
-        (let ((snapshot (org-writenotes--parse-subtree-at-point)))
-          (org-writenotes--broadcast-to-node-peers
-           "emacs.nodeModified" snapshot (plist-get snapshot :nodeId)))
-        (message "[Org-WriteNotes] Node flagged for flashcard review (:%s:)."
-                 org-writenotes-drill-tag)))))
+    (unwind-protect
+        (with-current-buffer (car loc)
+          (save-restriction
+            (widen)
+            (save-excursion
+              (goto-char (cdr loc))
+              (org-back-to-heading t)
+              (org-toggle-tag org-writenotes-drill-tag 'on)
+              (org-set-property "DRILL_CARD_TYPE" "simple")
+              (let ((snapshot (org-writenotes--parse-subtree-at-point)))
+                (org-writenotes--broadcast-to-node-peers
+                 "emacs.nodeModified" snapshot (plist-get snapshot :nodeId)))
+              (message "[Org-WriteNotes] Node flagged for flashcard review (:%s:)."
+                       org-writenotes-drill-tag))))
+      (org-writenotes--release-loc loc))))
 
 (defun org-writenotes--handle-flag-flashcard (params)
   "Handle the `node.flagFlashcard' RPC with PARAMS from the tablet companion."
@@ -433,79 +452,42 @@ A link is repaired when exactly one file with the same basename exists."
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (with-current-buffer (car loc)
-      (save-excursion
-        (goto-char (cdr loc))
-        (org-back-to-heading t)
-        (org-toggle-tag org-writenotes-drill-tag 'on)
-        (org-set-property "DRILL_CARD_TYPE" "simple")
-        (save-buffer)
-        (let ((snapshot (org-writenotes--parse-subtree-at-point)))
-          (org-writenotes--broadcast-to-node-peers
-           "emacs.nodeModified" snapshot (plist-get snapshot :nodeId))
-          `(:success t :nodeId ,node-id :tag ,org-writenotes-drill-tag))))))
+    (unwind-protect
+        (with-current-buffer (car loc)
+          (save-restriction
+            (widen)
+            (save-excursion
+              (goto-char (cdr loc))
+              (org-back-to-heading t)
+              (org-toggle-tag org-writenotes-drill-tag 'on)
+              (org-set-property "DRILL_CARD_TYPE" "simple")
+              (save-buffer)
+              (let ((snapshot (org-writenotes--parse-subtree-at-point)))
+                (org-writenotes--broadcast-to-node-peers
+                 "emacs.nodeModified" snapshot (plist-get snapshot :nodeId))
+                `(:success t :nodeId ,node-id :tag ,org-writenotes-drill-tag)))))
+      (org-writenotes--release-loc loc))))
 
-;;; C5: Inline preview cache keyed by file mtime ----------------------------
+;;; C5: Inline preview cache keyed by file mtime + size ---------------------
 
 (defvar org-writenotes--mtime-image-cache (make-hash-table :test 'equal)
-  "Cache of rendered SVG string/data keyed by `(filepath . mtime)'.")
+  "Cache of rendered SVG XML keyed by filepath -> `((MTIME . SIZE) . SVG-XML)'.")
 
 (defun org-writenotes--cached-svg-for-file (filepath)
-  "Return cached SVG XML string for FILEPATH if mtime matches, else nil."
+  "Return cached SVG XML string for FILEPATH if mtime and size match, else nil."
   (when (file-exists-p filepath)
-    (let* ((mtime (float-time (file-attribute-modification-time (file-attributes filepath))))
+    (let* ((stat (org-writenotes--file-stat filepath))
            (cached (gethash filepath org-writenotes--mtime-image-cache)))
-      (when (and cached (= (car cached) mtime))
+      (when (and stat cached (equal (car cached) stat))
         (cdr cached)))))
 
 (defun org-writenotes--put-cached-svg-for-file (filepath svg-xml)
-  "Store SVG-XML in mtime cache for FILEPATH."
+  "Store SVG-XML in mtime/size cache for FILEPATH (bounded to 64 entries)."
   (when (file-exists-p filepath)
-    (let ((mtime (float-time (file-attribute-modification-time (file-attributes filepath)))))
-      (puthash filepath (cons mtime svg-xml) org-writenotes--mtime-image-cache))))
-
-(defun org-writenotes--create-image-cache-advice (orig-fun &rest args)
-  "Use `org-writenotes--mtime-image-cache' for fast inline preview scrolling.
-ORIG-FUN is the advised function; ARGS are passed through safely whether
-advising `org-writenotes--create-image-svgz-advice' or `create-image'."
-  (if (functionp (car args))
-      (apply orig-fun args)
-    (let ((file-or-data (nth 0 args))
-          (type (nth 1 args))
-          (data-p (nth 2 args))
-          (props (nthcdr 3 args)))
-      (if (and (not data-p)
-               (stringp file-or-data)
-               (save-match-data (string-match-p "\\.svgz\\'" (downcase file-or-data)))
-               (file-exists-p file-or-data))
-          (let* ((abs-file (expand-file-name file-or-data))
-                 (cached-xml (org-writenotes--cached-svg-for-file abs-file))
-                 (final-props
-                  (if (and (bound-and-true-p org-writenotes-inline-max-width)
-                           (not (plist-member props :width))
-                           (not (plist-member props :max-width)))
-                      (append props (list :max-width org-writenotes-inline-max-width))
-                    props)))
-            (if (and cached-xml (stringp cached-xml) (> (length cached-xml) 0))
-                (let* ((adapted (or (ignore-errors (org-writenotes--adapt-svg-xml-for-theme cached-xml))
-                                    cached-xml))
-                       (scaled (if (fboundp 'org-writenotes--compensate-nonscaling-strokes)
-                                   (org-writenotes--compensate-nonscaling-strokes
-                                    adapted
-                                    (org-writenotes--inline-scale
-                                     (org-writenotes--svg-native-width cached-xml) final-props))
-                                 adapted)))
-                  (apply orig-fun scaled 'svg t final-props))
-              (let ((img (apply orig-fun file-or-data type data-p props)))
-                (when (and (not data-p) (file-exists-p abs-file))
-                  (let ((pair (ignore-errors (org-writenotes--read-and-repair-svgz abs-file))))
-                    (when (and pair (cdr pair))
-                      (org-writenotes--put-cached-svg-for-file abs-file (cdr pair)))))
-                img)))
-        (apply orig-fun args)))))
-
-(advice-remove 'org-writenotes--create-image-svgz-advice
-               #'org-writenotes--create-image-cache-advice)
+    (when (>= (hash-table-count org-writenotes--mtime-image-cache) 64)
+      (clrhash org-writenotes--mtime-image-cache))
+    (when-let* ((stat (org-writenotes--file-stat filepath)))
+      (puthash filepath (cons stat svg-xml) org-writenotes--mtime-image-cache))))
 
 ;;; A6: Transport hardening (Tailscale IP detection & bind) ------------------
 
@@ -637,22 +619,20 @@ PROC is the client process and MSG-TEXT the raw JSON-RPC message."
          (method (alist-get 'method req))
          (params (alist-get 'params req))
          (node (and (listp params) (alist-get 'nodeId params)))
-         (prev-node (and (processp proc) (process-get proc 'active-node)))
-         (fails (or (process-get proc 'auth-failures) 0)))
+         (prev-node (and (processp proc) (process-get proc 'active-node))))
     (when (and (stringp node) (processp proc) (process-get proc :authed))
       (process-put proc 'active-node node))
     (let ((result (funcall orig proc msg-text)))
-      (when (stringp node)
-        (process-put proc 'active-node node))
-      (when (and (equal method "session.hello")
-                 (= fails (or (process-get proc 'auth-failures) 0))
-                 (process-live-p proc))
-        (process-put proc 'client-name (alist-get 'clientName params))
-        (process-put proc 'presence-ok t))
-      (when (or (equal method "session.hello")
-                (not (equal prev-node (and (processp proc)
-                                           (process-get proc 'active-node)))))
-        (org-writenotes--broadcast-presence))
+      (when (and (processp proc) (process-get proc :authed))
+        (when (stringp node)
+          (process-put proc 'active-node node))
+        (when (and (equal method "session.hello")
+                   (process-live-p proc))
+          (process-put proc 'client-name (alist-get 'clientName params))
+          (process-put proc 'presence-ok t))
+        (when (or (equal method "session.hello")
+                  (not (equal prev-node (process-get proc 'active-node))))
+          (org-writenotes--broadcast-presence)))
       result)))
 
 (advice-add 'org-writenotes--dispatch-rpc :around #'org-writenotes--presence-around)
@@ -701,13 +681,18 @@ PROC is the client process and MSG-TEXT the raw JSON-RPC message."
                  (nid (or (process-get proc 'active-node)
                           org-writenotes--active-node-id))
                  (loc (and (stringp nid) (org-writenotes--locate-node nid)))
-                 (title (when loc
-                          (with-current-buffer (car loc)
-                            (save-excursion
-                              (goto-char (cdr loc))
-                              (ignore-errors
-                                (org-back-to-heading t)
-                                (org-get-heading t t t t))))))
+                 (has-loc (not (null loc)))
+                 (title (unwind-protect
+                            (when loc
+                              (with-current-buffer (car loc)
+                                (save-restriction
+                                  (widen)
+                                  (save-excursion
+                                    (goto-char (cdr loc))
+                                    (ignore-errors
+                                      (org-back-to-heading t)
+                                      (org-get-heading t t t t))))))
+                          (org-writenotes--release-loc loc)))
                  (etag (and (stringp nid)
                             (or (gethash nid org-writenotes--node-etags)
                                 (and (equal nid org-writenotes--active-node-id)
@@ -718,13 +703,16 @@ PROC is the client process and MSG-TEXT the raw JSON-RPC message."
                             idx name addr authed proto))
             (insert "   Active Node : ")
             (if (stringp nid)
-                (if loc
+                (if has-loc
                     (insert-text-button
                      (if title (format "%s  (%s)" title nid) nid)
                      'action (lambda (_)
                                (when-let* ((l (org-writenotes--locate-node nid)))
-                                 (pop-to-buffer (car l))
-                                 (goto-char (cdr l)))))
+                                 (unwind-protect
+                                     (progn
+                                       (pop-to-buffer (car l))
+                                       (goto-char (cdr l)))
+                                   (org-writenotes--release-loc l)))))
                   (insert nid " (unlocated)"))
               (insert "(none)"))
             (insert "\n")
@@ -796,20 +784,23 @@ This keeps tablet nodes addressable after their Org file is moved or renamed."
 (defun org-writenotes-sketch-backlinks (sketch-name)
   "Return a list of (FILE LINE HEADING) for Org entries linking to SKETCH-NAME.
 SKETCH-NAME is compared by file name, so moved sketches still match."
-  (let ((needle (regexp-quote (file-name-nondirectory sketch-name)))
-        results)
+  (let* ((bare (file-name-nondirectory sketch-name))
+         (needle (regexp-quote bare))
+         results)
     (dolist (file (org-writenotes--backlink-files))
       (when (file-readable-p file)
         (with-temp-buffer
           (insert-file-contents file)
-          (delay-mode-hooks (org-mode))
           (goto-char (point-min))
-          (while (re-search-forward (concat "\\[\\[[^]\n]*" needle "\\]") nil t)
-            (let ((line (line-number-at-pos))
-                  (heading (save-excursion
-                             (and (ignore-errors (org-back-to-heading t))
-                                  (org-get-heading t t t t)))))
-              (push (list file line (or heading "(before first heading)")) results))))))
+          (when (search-forward bare nil t)
+            (delay-mode-hooks (org-mode))
+            (goto-char (point-min))
+            (while (re-search-forward (concat "\\[\\[[^]\n]*" needle "\\]") nil t)
+              (let ((line (line-number-at-pos))
+                    (heading (save-excursion
+                               (and (ignore-errors (org-back-to-heading t))
+                                    (org-get-heading t t t t)))))
+                (push (list file line (or heading "(before first heading)")) results)))))))
     (nreverse results)))
 
 ;;;###autoload
