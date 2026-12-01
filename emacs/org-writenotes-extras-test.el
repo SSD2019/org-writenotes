@@ -296,7 +296,8 @@
                    (lambda (s) (cl-incf encode-calls) (concat "FRAME:" s))))
           (org-writenotes--broadcast-notification "emacs.themeChanged" '(:isDark t))
           (should (= encode-calls 1))
-          (should (consp org-writenotes--ws-frame-cache)))
+          ;; The cache is scoped to the broadcast and never outlives it.
+          (should (null org-writenotes--ws-frame-cache)))
       (delete-process c1)
       (delete-process c2)
       (delete-process c3))))

@@ -58,6 +58,15 @@ still generated and shown in the pairing QR code."
   :type 'boolean
   :group 'org-writenotes)
 
+(defcustom org-writenotes-allowed-origins nil
+  "Origin header values accepted in the WebSocket handshake.
+Web browsers always send an Origin header, and native tablet apps
+normally send none.  A handshake that carries an Origin not listed here
+is refused.  This stops web pages from driving Emacs through
+the server on localhost."
+  :type '(repeat string)
+  :group 'org-writenotes)
+
 (defcustom org-writenotes-image-dir "./writenotes"
   "Common directory for storing `.svgz' handwritten ink files.
 Can be a path relative to the `.org' file (e.g., \"./writenotes\") or an
@@ -96,10 +105,14 @@ All nodes share this directory so per-node subdirectories are not required."
   "Host the running server is actually bound to; drives token enforcement.")
 
 (defvar org-writenotes--rpc-json-cache nil
-  "Last `(TEXT . PARSED)' pair from `org-writenotes--read-rpc-json'.")
+  "`(TEXT . PARSED)' cell, bound only while one message is dispatched.
+Lets the core and every advice around `org-writenotes--dispatch-rpc'
+share one parse; nil outside dispatch, so no message is retained.")
 
 (defvar org-writenotes--ws-frame-cache nil
-  "Last `(PAYLOAD-PLIST . FRAME)' pair from `org-writenotes--ws-send-json'.")
+  "`(PAYLOAD-PLIST . FRAME)' bound only during one broadcast.
+Lets `org-writenotes--ws-send-json' frame a broadcast payload once for
+all clients; nil otherwise, so a mutated plist can never hit a stale frame.")
 
 (defvar org-writenotes--in-rpc-client nil
   "Client process currently executing a JSON-RPC request, or nil.")
@@ -540,6 +553,48 @@ Set to nil to disable periodic ADB tunnel maintenance."
   "Release any marker in LOC `(buffer . marker-or-pos)'."
   (when (and (consp loc) (markerp (cdr loc)))
     (set-marker (cdr loc) nil)))
+
+(defmacro org-writenotes--with-node (loc &rest body)
+  "Run BODY in the buffer of LOC, widened, with point at its marker.
+LOC is a `(buffer . marker)' pair from `org-writenotes--locate-node'.
+Point and restriction are restored and LOC's marker is released afterwards."
+  (declare (indent 1) (debug (form body)))
+  (let ((l (make-symbol "loc")))
+    `(let ((,l ,loc))
+       (unwind-protect
+           (with-current-buffer (car ,l)
+             (save-restriction
+               (widen)
+               (save-excursion
+                 (goto-char (cdr ,l))
+                 ,@body)))
+         (org-writenotes--release-loc ,l)))))
+
+;;; JSON-RPC errors
+
+(defconst org-writenotes-rpc-invalid-params -32602
+  "JSON-RPC error code for invalid method parameters.")
+(defconst org-writenotes-rpc-method-not-found -32601
+  "JSON-RPC error code for an unknown method.")
+(defconst org-writenotes-rpc-internal-error -32603
+  "JSON-RPC error code for any other failure.")
+(defconst org-writenotes-rpc-unauthenticated -32001
+  "JSON-RPC error code for a missing or failed `session.hello'.")
+
+(define-error 'org-writenotes-rpc-error "Org-WriteNotes RPC error")
+
+(defun org-writenotes--rpc-error (code format-string &rest args)
+  "Signal an `org-writenotes-rpc-error' with JSON-RPC CODE.
+The message is FORMAT-STRING formatted with ARGS."
+  (signal 'org-writenotes-rpc-error
+          (list code (apply #'format-message format-string args))))
+
+(defun org-writenotes--rpc-error-object (err)
+  "Return the JSON-RPC `error' plist for the condition ERR."
+  (if (eq (car err) 'org-writenotes-rpc-error)
+      `(:code ,(nth 1 err) :message ,(nth 2 err))
+    `(:code ,org-writenotes-rpc-internal-error
+      :message ,(error-message-string err))))
 
 (defun org-writenotes--gunzip-once (bytes)
   "Decompress one gzip layer from unibyte string BYTES, returning unibyte string."
@@ -1010,6 +1065,13 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
       (let ((file (match-string 1 target-id))
             (kind (match-string 2 target-id))
             (val (match-string 3 target-id)))
+        ;; Node ids from a client name a file directly: only open Org files.
+        (when (and org-writenotes--in-rpc-client
+                   (not (and (file-name-absolute-p file)
+                             (string-match-p "\\.org\\'" file))))
+          (org-writenotes--rpc-error org-writenotes-rpc-invalid-params
+                                     "Node id must name an absolute .org file: %s"
+                                     file))
         (when (and file (file-exists-p file))
           (let ((buf (find-file-noselect file)))
             (with-current-buffer buf
@@ -1839,45 +1901,39 @@ QUERY narrows search results.  DATE (YYYY-MM-DD) picks the agenda day."
          (checkbox-re "^\\(\\s-*[-+*]\\s-+\\[\\)\\([ Xx-]\\)\\(\\]\\s-+.*\\)$"))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end)))
+        (goto-char (point-min))
+        (forward-line (1- line-num))
+        ;; If line numbers shifted (e.g. due to drawer insertion), search within node body
+        (unless (and (>= (point) beg) (< (point) body-end) (looking-at checkbox-re))
+          (let ((best-pos nil)
+                (best-dist most-positive-fixnum))
             (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end)))
-                (goto-char (point-min))
-                (forward-line (1- line-num))
-                ;; If line numbers shifted (e.g. due to drawer insertion), search within node body
-                (unless (and (>= (point) beg) (< (point) body-end) (looking-at checkbox-re))
-                  (let ((best-pos nil)
-                        (best-dist most-positive-fixnum))
-                    (save-excursion
-                      (goto-char beg)
-                      (while (re-search-forward checkbox-re body-end t)
-                        (let* ((cand-pos (match-beginning 0))
-                               (cand-line (line-number-at-pos cand-pos))
-                               (dist (abs (- cand-line line-num))))
-                          (when (< dist best-dist)
-                            (setq best-dist dist
-                                  best-pos cand-pos)))))
-                    (when best-pos
-                      (goto-char best-pos))))
-                (when (looking-at checkbox-re)
-                  (let ((box-char (cond
-                                   ((equal new-state "checked") "X")
-                                   ((equal new-state "partial") "-")
-                                   (t " "))))
-                    (replace-match box-char t t nil 2))
-                  (org-update-checkbox-count-maybe)))
-              (goto-char (cdr loc))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+              (goto-char beg)
+              (while (re-search-forward checkbox-re body-end t)
+                (let* ((cand-pos (match-beginning 0))
+                       (cand-line (line-number-at-pos cand-pos))
+                       (dist (abs (- cand-line line-num))))
+                  (when (< dist best-dist)
+                    (setq best-dist dist
+                          best-pos cand-pos)))))
+            (when best-pos
+              (goto-char best-pos))))
+        (when (looking-at checkbox-re)
+          (let ((box-char (cond
+                           ((equal new-state "checked") "X")
+                           ((equal new-state "partial") "-")
+                           (t " "))))
+            (replace-match box-char t t nil 2))
+          (org-update-checkbox-count-maybe)))
+      (goto-char (cdr loc))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--locate-checklist-line (beg body-end line-num)
   "Locate the checklist item line near LINE-NUM within BEG..BODY-END."
@@ -1914,44 +1970,38 @@ Supports:
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end)))
-                (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
-                  (when new-state
-                    (let ((box-char (cond
-                                     ((equal new-state "checked") "X")
-                                     ((equal new-state "partial") "-")
-                                     (t " "))))
-                      (replace-match box-char t t nil 4)))
-                  (when new-text
-                    (org-writenotes--locate-checklist-line beg body-end (line-number-at-pos))
-                    (replace-match new-text t t nil 6))
-                  (pcase action
-                    ("indent"
-                     (beginning-of-line)
-                     (insert "  "))
-                    ("outdent"
-                     (beginning-of-line)
-                     (when (looking-at "^  ")
-                       (delete-char 2)))
-                    ("moveUp"
-                     (ignore-errors (org-move-item-up)))
-                    ("moveDown"
-                     (ignore-errors (org-move-item-down))))
-                  (org-update-checkbox-count-maybe)))
-              (goto-char (cdr loc))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end)))
+        (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
+          (when new-state
+            (let ((box-char (cond
+                             ((equal new-state "checked") "X")
+                             ((equal new-state "partial") "-")
+                             (t " "))))
+              (replace-match box-char t t nil 4)))
+          (when new-text
+            (org-writenotes--locate-checklist-line beg body-end (line-number-at-pos))
+            (replace-match new-text t t nil 6))
+          (pcase action
+            ("indent"
+             (beginning-of-line)
+             (insert "  "))
+            ("outdent"
+             (beginning-of-line)
+             (when (looking-at "^  ")
+               (delete-char 2)))
+            ("moveUp"
+             (ignore-errors (org-move-item-up)))
+            ("moveDown"
+             (ignore-errors (org-move-item-down))))
+          (org-update-checkbox-count-maybe)))
+      (goto-char (cdr loc))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-delete-checklist-item (params)
   "Delete a checklist item at `line' in the Org node specified by PARAMS."
@@ -1960,25 +2010,19 @@ Supports:
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end)))
-                (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
-                  (delete-region (line-beginning-position)
-                                 (min (point-max) (1+ (line-end-position))))
-                  (org-update-checkbox-count-maybe)))
-              (goto-char (cdr loc))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end)))
+        (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
+          (delete-region (line-beginning-position)
+                         (min (point-max) (1+ (line-end-position))))
+          (org-update-checkbox-count-maybe)))
+      (goto-char (cdr loc))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-execute-code-block (params)
   "Execute the Org Babel source block at `startLine' in the node specified by PARAMS."
@@ -1987,38 +2031,33 @@ Supports:
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end))
-                     (case-fold-search t))
-                (goto-char (point-min))
-                (when (and (integerp start-line) (> start-line 0))
-                  (forward-line (1- start-line)))
-                (unless (and (>= (point) beg) (< (point) body-end)
-                             (looking-at-p "^\\s-*#\\+BEGIN_SRC\\b"))
-                  (goto-char beg)
-                  (re-search-forward "^\\s-*#\\+BEGIN_SRC\\b" body-end t))
-                (beginning-of-line)
-                (when (looking-at-p "^\\s-*#\\+BEGIN_SRC\\b")
-                  (let ((org-confirm-babel-evaluate nil))
-                    (condition-case err
-                        (org-babel-execute-src-block)
-                      (error
-                       (save-excursion
-                         (when (re-search-forward "^\\s-*#\\+END_SRC\\b" body-end t)
-                           (end-of-line)
-                           (insert (format "\n#+RESULTS:\n: Error: %s" (error-message-string err))))))))
-                  (save-buffer)))
-              (goto-char (cdr loc))
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end))
+             (case-fold-search t))
+        (goto-char (point-min))
+        (when (and (integerp start-line) (> start-line 0))
+          (forward-line (1- start-line)))
+        (unless (and (>= (point) beg) (< (point) body-end)
+                     (looking-at-p "^\\s-*#\\+BEGIN_SRC\\b"))
+          (goto-char beg)
+          (re-search-forward "^\\s-*#\\+BEGIN_SRC\\b" body-end t))
+        (beginning-of-line)
+        (when (looking-at-p "^\\s-*#\\+BEGIN_SRC\\b")
+          ;; Honor `org-confirm-babel-evaluate': a remote client must not run
+          ;; code the user has not approved in Emacs.
+          (condition-case err
+              (org-babel-execute-src-block)
+            (error
+             (save-excursion
+               (when (re-search-forward "^\\s-*#\\+END_SRC\\b" body-end t)
+                 (end-of-line)
+                 (insert (format "\n#+RESULTS:\n: Error: %s" (error-message-string err)))))))
+          (save-buffer)))
+      (goto-char (cdr loc))
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-update-table-cell (params)
   "Update a cell `(row, col)' in the Org table starting at `startLine' in PARAMS."
@@ -2030,49 +2069,43 @@ Supports:
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end)))
-                (goto-char (point-min))
-                (when (and (integerp start-line) (> start-line 0))
-                  (forward-line (1- start-line)))
-                (unless (and (>= (point) beg) (< (point) body-end)
-                             (looking-at-p "^\\s-*|"))
-                  (goto-char beg)
-                  (re-search-forward "^\\s-*|" body-end t))
-                (beginning-of-line)
-                (let ((cur-data-row 0)
-                      (updated nil))
-                  (while (and (not updated)
-                              (< (point) body-end)
-                              (looking-at "^\\s-*|\\(.*\\)|\\s-*$"))
-                    (let ((inner (match-string-no-properties 1)))
-                      (unless (string-match-p "^[-+]+$" (string-trim inner))
-                        (if (= cur-data-row row-idx)
-                            (let* ((cells (mapcar #'string-trim (split-string inner "|"))))
-                              (while (<= (length cells) col-idx)
-                                (setq cells (append cells (list ""))))
-                              (setf (nth col-idx cells) (string-trim new-val))
-                              (delete-region (line-beginning-position) (line-end-position))
-                              (insert (concat "| " (mapconcat #'identity cells " | ") " |"))
-                              (ignore-errors (org-table-align))
-                              (setq updated t))
-                          (setq cur-data-row (1+ cur-data-row)))))
-                    (unless updated
-                      (unless (zerop (forward-line 1))
-                        (goto-char body-end))))))
-              (goto-char (cdr loc))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end)))
+        (goto-char (point-min))
+        (when (and (integerp start-line) (> start-line 0))
+          (forward-line (1- start-line)))
+        (unless (and (>= (point) beg) (< (point) body-end)
+                     (looking-at-p "^\\s-*|"))
+          (goto-char beg)
+          (re-search-forward "^\\s-*|" body-end t))
+        (beginning-of-line)
+        (let ((cur-data-row 0)
+              (updated nil))
+          (while (and (not updated)
+                      (< (point) body-end)
+                      (looking-at "^\\s-*|\\(.*\\)|\\s-*$"))
+            (let ((inner (match-string-no-properties 1)))
+              (unless (string-match-p "^[-+]+$" (string-trim inner))
+                (if (= cur-data-row row-idx)
+                    (let* ((cells (mapcar #'string-trim (split-string inner "|"))))
+                      (while (<= (length cells) col-idx)
+                        (setq cells (append cells (list ""))))
+                      (setf (nth col-idx cells) (string-trim new-val))
+                      (delete-region (line-beginning-position) (line-end-position))
+                      (insert (concat "| " (mapconcat #'identity cells " | ") " |"))
+                      (ignore-errors (org-table-align))
+                      (setq updated t))
+                  (setq cur-data-row (1+ cur-data-row)))))
+            (unless updated
+              (unless (zerop (forward-line 1))
+                (goto-char body-end))))))
+      (goto-char (cdr loc))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-clock-in (params)
   "Start `org-clock-in' on the Org node specified by PARAMS.
@@ -2083,22 +2116,16 @@ property first."
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (when (and (stringp effort) (not (string-empty-p (string-trim effort))))
-                (org-entry-put (point) "Effort" (string-trim effort)))
-              (ignore-errors
-                (require 'org-clock)
-                (org-clock-in))
-              (save-buffer)
-              (goto-char (cdr loc))
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (when (and (stringp effort) (not (string-empty-p (string-trim effort))))
+        (org-entry-put (point) "Effort" (string-trim effort)))
+      (ignore-errors
+        (require 'org-clock)
+        (org-clock-in))
+      (save-buffer)
+      (goto-char (cdr loc))
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-clock-out (params)
   "Stop `org-clock-out' on the active clock or the node specified by PARAMS."
@@ -2106,21 +2133,15 @@ property first."
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (ignore-errors
-                (require 'org-clock)
-                (when (and (fboundp 'org-clocking-p) (org-clocking-p))
-                  (org-clock-out)))
-              (save-buffer)
-              (goto-char (cdr loc))
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (ignore-errors
+        (require 'org-clock)
+        (when (and (fboundp 'org-clocking-p) (org-clocking-p))
+          (org-clock-out)))
+      (save-buffer)
+      (goto-char (cdr loc))
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-insert-ocr-text (params)
   "Insert converted handwriting OCR text into the Org node specified by PARAMS.
@@ -2259,42 +2280,36 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end)))
-                (cond
-                 ((and (integerp after-line) (> after-line 0))
-                  (goto-char (point-min))
-                  (forward-line (1- after-line))
-                  (goto-char (min body-end (line-end-position)))
-                  (insert (format "\n- [ ] %s" text)))
-                 ((re-search-forward "^\\s-*[-+*]\\s-+\\[[ Xx-]\\].*$" body-end t)
-                  (while (and (< (point) body-end)
-                              (save-excursion
-                                (forward-line 1)
-                                (and (< (point) body-end)
-                                     (looking-at-p "^\\s-*[-+*]\\s-+\\[[ Xx-]\\]"))))
-                    (forward-line 1))
-                  (end-of-line)
-                  (insert (format "\n- [ ] %s" text)))
-                 (t
-                  (org-writenotes--goto-body-start beg body-end)
-                  (unless (bolp) (insert "\n"))
-                  (insert (format "- [ ] %s\n" text))))
-                (org-update-checkbox-count-maybe)
-                (goto-char (cdr loc))
-                (org-writenotes--node-id-at-point t)
-                (save-buffer))
-              (goto-char (cdr loc))
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end)))
+        (cond
+         ((and (integerp after-line) (> after-line 0))
+          (goto-char (point-min))
+          (forward-line (1- after-line))
+          (goto-char (min body-end (line-end-position)))
+          (insert (format "\n- [ ] %s" text)))
+         ((re-search-forward "^\\s-*[-+*]\\s-+\\[[ Xx-]\\].*$" body-end t)
+          (while (and (< (point) body-end)
+                      (save-excursion
+                        (forward-line 1)
+                        (and (< (point) body-end)
+                             (looking-at-p "^\\s-*[-+*]\\s-+\\[[ Xx-]\\]"))))
+            (forward-line 1))
+          (end-of-line)
+          (insert (format "\n- [ ] %s" text)))
+         (t
+          (org-writenotes--goto-body-start beg body-end)
+          (unless (bolp) (insert "\n"))
+          (insert (format "- [ ] %s\n" text))))
+        (org-update-checkbox-count-maybe)
+        (goto-char (cdr loc))
+        (org-writenotes--node-id-at-point t)
+        (save-buffer))
+      (goto-char (cdr loc))
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-update-header (params)
   "Update TODO keyword, priority, title, tags, scheduled, or deadline of the Org node in PARAMS."
@@ -2313,42 +2328,36 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (when has-todo
-                (if (or (null todo) (eq todo :null)
-                        (and (stringp todo) (string-empty-p (string-trim todo))))
-                    (org-todo 'none)
-                  (org-todo todo)))
-              (when has-prio
-                (if (or (null prio) (eq prio :null)
-                        (and (stringp prio) (string-empty-p (string-trim prio))))
-                    (org-priority 'remove)
-                  (when (and (stringp prio) (> (length prio) 0))
-                    (org-priority (aref prio 0)))))
-              (when title
-                (org-edit-headline title))
-              (when has-tags
-                (if (or (null tags) (eq tags :null))
-                    (org-set-tags nil)
-                  (org-set-tags (append tags nil))))
-              (when has-sched
-                (if (or (null sched) (eq sched :null) (and (stringp sched) (string-empty-p (string-trim sched))))
-                    (ignore-errors (org-schedule '(4)))
-                  (ignore-errors (org-schedule nil sched))))
-              (when has-deadl
-                (if (or (null deadl) (eq deadl :null) (and (stringp deadl) (string-empty-p (string-trim deadl))))
-                    (ignore-errors (org-deadline '(4)))
-                  (ignore-errors (org-deadline nil deadl))))
-              (goto-char (cdr loc))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (when has-todo
+        (if (or (null todo) (eq todo :null)
+                (and (stringp todo) (string-empty-p (string-trim todo))))
+            (org-todo 'none)
+          (org-todo todo)))
+      (when has-prio
+        (if (or (null prio) (eq prio :null)
+                (and (stringp prio) (string-empty-p (string-trim prio))))
+            (org-priority 'remove)
+          (when (and (stringp prio) (> (length prio) 0))
+            (org-priority (aref prio 0)))))
+      (when title
+        (org-edit-headline title))
+      (when has-tags
+        (if (or (null tags) (eq tags :null))
+            (org-set-tags nil)
+          (org-set-tags (append tags nil))))
+      (when has-sched
+        (if (or (null sched) (eq sched :null) (and (stringp sched) (string-empty-p (string-trim sched))))
+            (ignore-errors (org-schedule '(4)))
+          (ignore-errors (org-schedule nil sched))))
+      (when has-deadl
+        (if (or (null deadl) (eq deadl :null) (and (stringp deadl) (string-empty-p (string-trim deadl))))
+            (ignore-errors (org-deadline '(4)))
+          (ignore-errors (org-deadline nil deadl))))
+      (goto-char (cdr loc))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-update-paragraph (params)
   "Replace paragraph text starting at `startLine' in the Org node specified by PARAMS."
@@ -2360,54 +2369,48 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-back-to-heading t)
-              (let* ((beg (point))
-                     (sub-end (save-excursion (org-end-of-subtree t t) (point)))
-                     (body-end (org-writenotes--body-end-pos beg sub-end))
-                     (body-start (save-excursion
-                                   (org-writenotes--goto-body-start beg body-end)
-                                   (point))))
-                (cond
-                 ((and old-text (not (string-empty-p old-text))
-                       (save-excursion
-                         (goto-char body-start)
-                         (search-forward old-text body-end t)))
-                  (goto-char body-start)
-                  (when (search-forward old-text body-end t)
-                    (replace-match (or new-text "") t t)))
-                 ((and (integerp start-line) (> start-line 0)
-                       (integerp end-line) (>= end-line start-line))
-                  (goto-char (point-min))
-                  (forward-line (1- start-line))
-                  (let* ((line-beg (max body-start (min body-end (line-beginning-position))))
-                         (raw-end (save-excursion
-                                    (goto-char (point-min))
-                                    (forward-line (1- end-line))
-                                    (line-end-position)))
-                         (line-end (max line-beg (min body-end raw-end))))
-                    (delete-region line-beg line-end)
-                    (goto-char line-beg)
-                    (insert (or new-text ""))))
-                 ((and (integerp start-line) (> start-line 0))
-                  (goto-char (point-min))
-                  (forward-line (1- start-line))
-                  (let* ((line-beg (max body-start (min body-end (line-beginning-position))))
-                         (line-end (max line-beg (min body-end (line-end-position)))))
-                    (delete-region line-beg line-end)
-                    (goto-char line-beg)
-                    (insert (or new-text "")))))
-                (goto-char (cdr loc))
-                (org-writenotes--node-id-at-point t)
-                (save-buffer))
-              (goto-char (cdr loc))
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-back-to-heading t)
+      (let* ((beg (point))
+             (sub-end (save-excursion (org-end-of-subtree t t) (point)))
+             (body-end (org-writenotes--body-end-pos beg sub-end))
+             (body-start (save-excursion
+                           (org-writenotes--goto-body-start beg body-end)
+                           (point))))
+        (cond
+         ((and old-text (not (string-empty-p old-text))
+               (save-excursion
+                 (goto-char body-start)
+                 (search-forward old-text body-end t)))
+          (goto-char body-start)
+          (when (search-forward old-text body-end t)
+            (replace-match (or new-text "") t t)))
+         ((and (integerp start-line) (> start-line 0)
+               (integerp end-line) (>= end-line start-line))
+          (goto-char (point-min))
+          (forward-line (1- start-line))
+          (let* ((line-beg (max body-start (min body-end (line-beginning-position))))
+                 (raw-end (save-excursion
+                            (goto-char (point-min))
+                            (forward-line (1- end-line))
+                            (line-end-position)))
+                 (line-end (max line-beg (min body-end raw-end))))
+            (delete-region line-beg line-end)
+            (goto-char line-beg)
+            (insert (or new-text ""))))
+         ((and (integerp start-line) (> start-line 0))
+          (goto-char (point-min))
+          (forward-line (1- start-line))
+          (let* ((line-beg (max body-start (min body-end (line-beginning-position))))
+                 (line-end (max line-beg (min body-end (line-end-position)))))
+            (delete-region line-beg line-end)
+            (goto-char line-beg)
+            (insert (or new-text "")))))
+        (goto-char (cdr loc))
+        (org-writenotes--node-id-at-point t)
+        (save-buffer))
+      (goto-char (cdr loc))
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-set-property (params)
   "Set an Org `:PROPERTIES:' drawer key-value pair on the node in PARAMS."
@@ -2418,17 +2421,11 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
     (unless (and loc key)
       (org-writenotes--release-loc loc)
       (error "Missing node or key for node.setProperty"))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
-            (save-excursion
-              (goto-char (cdr loc))
-              (org-set-property key (or val ""))
-              (org-writenotes--node-id-at-point t)
-              (save-buffer)
-              (org-writenotes--parse-subtree-at-point))))
-      (org-writenotes--release-loc loc))))
+    (org-writenotes--with-node loc
+      (org-set-property key (or val ""))
+      (org-writenotes--node-id-at-point t)
+      (save-buffer)
+      (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-insert-ink-block (params)
   "Create a `.svgz' file in the common directory and link it into the Org node.
@@ -2783,36 +2780,30 @@ Any existing drawer is removed and, when OCR-TEXT is non-blank, replaced by a
 fresh one.  A drawer is created where none existed only when CREATE or
 `org-writenotes-auto-sync-ocr-drawer' is non-nil."
   (when-let* ((loc (org-writenotes--locate-node node-id)))
-    (unwind-protect
-        (with-current-buffer (car loc)
-          (save-restriction
-            (widen)
+    (org-writenotes--with-node loc
+      (let* ((end (save-excursion (org-end-of-subtree t t) (point)))
+             (link-re (format "\\[\\[\\(?:file:\\|attachment:\\)?[^]\n]*?%s\\(?:\\]\\[[^]\n]*\\)?\\]\\]"
+                              (regexp-quote bare-filename))))
+        (when (re-search-forward link-re end t)
+          (let* ((had-drawer nil)
+                 (trimmed-ocr (when (and ocr-text (stringp ocr-text))
+                                (string-trim ocr-text)))
+                 (has-text (and trimmed-ocr (not (string-empty-p trimmed-ocr))))
+                 (may-create (or create org-writenotes-auto-sync-ocr-drawer)))
+            ;; Check and clean up any existing duplicate drawer(s) following the link
             (save-excursion
-              (goto-char (cdr loc))
-              (let* ((end (save-excursion (org-end-of-subtree t t) (point)))
-                     (link-re (format "\\[\\[\\(?:file:\\|attachment:\\)?[^]\n]*?%s\\(?:\\]\\[[^]\n]*\\)?\\]\\]"
-                                      (regexp-quote bare-filename))))
-                (when (re-search-forward link-re end t)
-                  (let* ((had-drawer nil)
-                         (trimmed-ocr (when (and ocr-text (stringp ocr-text))
-                                        (string-trim ocr-text)))
-                         (has-text (and trimmed-ocr (not (string-empty-p trimmed-ocr))))
-                         (may-create (or create org-writenotes-auto-sync-ocr-drawer)))
-                    ;; Check and clean up any existing duplicate drawer(s) following the link
-                    (save-excursion
-                      (skip-chars-forward " \t\n")
-                      (beginning-of-line)
-                      (let ((drawer-re "^[ \t]*:WRITENOTES_OCR:[ \t]*\n\\(?:.*\n\\)*?[ \t]*:END:[ \t]*\n?"))
-                        (while (looking-at drawer-re)
-                          (setq had-drawer t)
-                          (replace-match "" t t))))
-                    ;; Insert single clean drawer only if creation is allowed OR a drawer was already present
-                    (when (and has-text (or may-create had-drawer))
-                      (end-of-line)
-                      (insert (format "\n:WRITENOTES_OCR:\n%s\n:END:\n" trimmed-ocr)))
-                    (when (or had-drawer (and may-create has-text))
-                      (save-buffer))))))))
-      (org-writenotes--release-loc loc))))
+              (skip-chars-forward " \t\n")
+              (beginning-of-line)
+              (let ((drawer-re "^[ \t]*:WRITENOTES_OCR:[ \t]*\n\\(?:.*\n\\)*?[ \t]*:END:[ \t]*\n?"))
+                (while (looking-at drawer-re)
+                  (setq had-drawer t)
+                  (replace-match "" t t))))
+            ;; Insert single clean drawer only if creation is allowed OR a drawer was already present
+            (when (and has-text (or may-create had-drawer))
+              (end-of-line)
+              (insert (format "\n:WRITENOTES_OCR:\n%s\n:END:\n" trimmed-ocr)))
+            (when (or had-drawer (and may-create has-text))
+              (save-buffer))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Idle-time handwriting recognition (local TrOCR helper)
@@ -3175,16 +3166,16 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
 (defun org-writenotes--ws-send-json (proc payload-plist)
   "Serialize PAYLOAD-PLIST to JSON and send over WebSocket PROC."
   (when (and proc (process-live-p proc))
-    (let ((frame (if (and org-writenotes--ws-frame-cache
-                          (eq (car org-writenotes--ws-frame-cache) payload-plist))
-                     (cdr org-writenotes--ws-frame-cache)
-                   (let* ((json-str (json-serialize payload-plist
-                                                    :null-object :null
-                                                    :false-object :false))
-                          (encoded (org-writenotes--ws-encode-frame json-str)))
-                     (setq org-writenotes--ws-frame-cache (cons payload-plist encoded))
-                     encoded))))
-      (process-send-string proc frame))))
+    (process-send-string
+     proc
+     (if (eq (car org-writenotes--ws-frame-cache) payload-plist)
+         (cdr org-writenotes--ws-frame-cache)
+       (org-writenotes--ws-json-frame payload-plist)))))
+
+(defun org-writenotes--ws-json-frame (payload-plist)
+  "Serialize PAYLOAD-PLIST to JSON and return it as a WebSocket text frame."
+  (org-writenotes--ws-encode-frame
+   (json-serialize payload-plist :null-object :null :false-object :false)))
 
 (defun org-writenotes--record-pushed-etags (clients snapshot)
   "Record each `ink_canvas' block `:etag' in SNAPSHOT on CLIENTS."
@@ -3215,9 +3206,10 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
         (dolist (client org-writenotes--clients)
           (process-put client 'active-node focused-nid)))))
   (when org-writenotes--clients
-    (let ((payload `(:jsonrpc "2.0"
-                     :method ,method
-                     :params ,params-plist)))
+    ;; Serialize and frame once; the cache lives only for this loop.
+    (let* ((payload `(:jsonrpc "2.0" :method ,method :params ,params-plist))
+           (org-writenotes--ws-frame-cache
+            (cons payload (org-writenotes--ws-json-frame payload))))
       (dolist (client org-writenotes--clients)
         (condition-case err
             (org-writenotes--ws-send-json client payload)
@@ -3256,26 +3248,29 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
     (let ((peers (org-writenotes--peers-for-node node-id exclude-proc)))
       (when peers
         (when-let* ((loc (org-writenotes--locate-node node-id)))
-          (unwind-protect
-              (with-current-buffer (car loc)
-                (save-restriction
-                  (widen)
-                  (save-excursion
-                    (goto-char (cdr loc))
-                    (let ((snapshot (org-writenotes--parse-subtree-at-point t))
-                          (org-writenotes--clients peers))
-                      (org-writenotes--record-pushed-etags peers snapshot)
-                      (org-writenotes--broadcast-notification "emacs.nodeModified" snapshot)))))
-            (org-writenotes--release-loc loc)))))))
+          (org-writenotes--with-node loc
+            (let ((snapshot (org-writenotes--parse-subtree-at-point t))
+                  (org-writenotes--clients peers))
+              (org-writenotes--record-pushed-etags peers snapshot)
+              (org-writenotes--broadcast-notification "emacs.nodeModified" snapshot))))))))
 
 (defun org-writenotes--read-rpc-json (text)
-  "Parse JSON-RPC TEXT into an alist, reusing the result for the same string object."
-  (if (and org-writenotes--rpc-json-cache (eq (car org-writenotes--rpc-json-cache) text))
-      (cdr org-writenotes--rpc-json-cache)
-    (let ((parsed (json-parse-string text :object-type 'alist :array-type 'list
-                                     :null-object nil :false-object :json-false)))
-      (setq org-writenotes--rpc-json-cache (cons text parsed))
-      parsed)))
+  "Parse JSON-RPC TEXT into an alist.
+Within `org-writenotes--handle-message' the parse of TEXT is reused."
+  (let ((cache org-writenotes--rpc-json-cache))
+    (if (and cache (eq (car cache) text))
+        (cdr cache)
+      (let ((parsed (json-parse-string text :object-type 'alist :array-type 'list
+                                       :null-object nil :false-object :json-false)))
+        (when cache
+          (setcar cache text)
+          (setcdr cache parsed))
+        parsed))))
+
+(defun org-writenotes--handle-message (proc text)
+  "Dispatch the complete JSON-RPC message TEXT received on PROC."
+  (let ((org-writenotes--rpc-json-cache (cons nil nil)))
+    (org-writenotes--dispatch-rpc proc text)))
 
 (defun org-writenotes--register-client (proc)
   "Add authenticated PROC to the broadcast list and push the active node to it."
@@ -3286,18 +3281,12 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
       (process-put proc 'active-node org-writenotes--active-node-id))
     (let ((loc (org-writenotes--locate-node org-writenotes--active-node-id)))
       (when loc
-        (unwind-protect
-            (with-current-buffer (car loc)
-              (save-restriction
-                (widen)
-                (save-excursion
-                  (goto-char (cdr loc))
-                  (org-writenotes--ws-send-json
-                   proc
-                   `(:jsonrpc "2.0"
-                     :method "emacs.focusNode"
-                     :params ,(org-writenotes--parse-subtree-at-point))))))
-          (org-writenotes--release-loc loc))))))
+        (org-writenotes--with-node loc
+          (org-writenotes--ws-send-json
+           proc
+           `(:jsonrpc "2.0"
+                      :method "emacs.focusNode"
+                      :params ,(org-writenotes--parse-subtree-at-point))))))))
 
 (defun org-writenotes--dispatch-rpc (proc msg-text)
   "Handle an incoming JSON-RPC 2.0 request MSG-TEXT from client PROC."
@@ -3312,7 +3301,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                (result nil))
           (setq req-id id)
           (unless (or (equal method "session.hello") (process-get proc :authed))
-            (error "Not authenticated: send session.hello first"))
+            (org-writenotes--rpc-error org-writenotes-rpc-unauthenticated
+                                       "Not authenticated: send session.hello first"))
           (when (and (processp proc) (stringp param-node))
             (process-put proc 'active-node param-node))
           (setq result
@@ -3325,7 +3315,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                                             '("127.0.0.1" "localhost")))
                                 org-writenotes--session-token
                                 (not (equal token org-writenotes--session-token)))
-                       (error "Authentication failed: invalid session token"))
+                       (org-writenotes--rpc-error org-writenotes-rpc-unauthenticated
+                                                  "Authentication failed: invalid session token"))
                      (process-put proc :authed t)
                      (when (processp proc)
                        (cl-pushnew proc org-writenotes--clients)
@@ -3352,14 +3343,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                      (when (and (processp proc) (stringp nid))
                        (process-put proc 'active-node nid))
                      (if loc
-                         (unwind-protect
-                             (with-current-buffer (car loc)
-                               (save-restriction
-                                 (widen)
-                                 (save-excursion
-                                   (goto-char (cdr loc))
-                                   (org-writenotes--parse-subtree-at-point))))
-                           (org-writenotes--release-loc loc))
+                         (org-writenotes--with-node loc
+                           (org-writenotes--parse-subtree-at-point))
                        (error "Could not locate Org node: %s" nid))))
                   ("node.toggleCheckbox"
                    (org-writenotes--handle-toggle-checkbox params))
@@ -3398,7 +3383,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                   ("ink.commit"
                    (org-writenotes--handle-ink-commit params))
                   (_
-                   (error "Unknown JSON-RPC method: %s" method))))
+                   (org-writenotes--rpc-error org-writenotes-rpc-method-not-found
+                                              "Unknown JSON-RPC method: %s" method))))
           (when id
             (org-writenotes--ws-send-json
              proc
@@ -3417,13 +3403,25 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                 (org-writenotes--notify-node-peers
                  (alist-get 'parentId params) proc)))))
       (error
-       (message "[Org-WriteNotes] RPC Error: %s" (error-message-string err))
-       (when req-id
-         (org-writenotes--ws-send-json
-          proc
-          `(:jsonrpc "2.0"
-            :id ,req-id
-            :error (:code -32603 :message ,(error-message-string err)))))))))
+       (let ((err-obj (org-writenotes--rpc-error-object err)))
+         (message "[Org-WriteNotes] RPC Error: %s" (plist-get err-obj :message))
+         (when req-id
+           (org-writenotes--ws-send-json
+            proc
+            `(:jsonrpc "2.0" :id ,req-id :error ,err-obj))))))))
+
+(defun org-writenotes--handshake-origin-allowed-p (headers)
+  "Return non-nil if the HTTP upgrade HEADERS may open a WebSocket.
+A request without an Origin header (native apps) is allowed; one with an
+Origin (any web page) must match `org-writenotes-allowed-origins'."
+  (let ((case-fold-search t))
+    (if (string-match "^Origin:[ \t]*\\([^\r\n]*\\)" headers)
+        (let ((origin (string-trim (match-string 1 headers))))
+          (or (member origin org-writenotes-allowed-origins)
+              (progn
+                (message "[Org-WriteNotes] Refused WebSocket from origin %s" origin)
+                nil)))
+      t)))
 
 (defun org-writenotes--ws-frame-needed (buf)
   "Return the total byte count of the frame starting BUF, or nil if its header is incomplete."
@@ -3470,8 +3468,9 @@ current frame is complete, so large frames are joined once, not per chunk."
         (let* ((headers-end (match-end 0))
                (headers (substring buf 0 headers-end))
                (rest (substring buf headers-end)))
-          (if (let ((case-fold-search t))
-                (string-match "Sec-WebSocket-Key:\\s-*\\([^\r\n]+\\)" headers))
+          (if (and (org-writenotes--handshake-origin-allowed-p headers)
+                   (let ((case-fold-search t))
+                     (string-match "Sec-WebSocket-Key:\\s-*\\([^\r\n]+\\)" headers)))
               (let* ((key (match-string 1 headers))
                      (accept (org-writenotes--ws-accept-key key))
                      (resp (concat
@@ -3510,7 +3509,7 @@ current frame is complete, so large frames are joined once, not per chunk."
                         (process-put proc :ws-frag-opcode nil)
                         (process-put proc :ws-frag-chunks nil)
                         (process-put proc :ws-frag-len 0)
-                        (org-writenotes--dispatch-rpc proc payload))
+                        (org-writenotes--handle-message proc payload))
                     (process-put proc :ws-frag-opcode 1)
                     (process-put proc :ws-frag-chunks (list payload))
                     (process-put proc :ws-frag-len (length payload))))
@@ -3543,7 +3542,7 @@ current frame is complete, so large frames are joined once, not per chunk."
                                   (process-put proc :ws-frag-chunks nil)
                                   (process-put proc :ws-frag-len 0)
                                   (when (= frag-op 1)
-                                    (org-writenotes--dispatch-rpc
+                                    (org-writenotes--handle-message
                                      proc (decode-coding-string full 'utf-8))))
                               (process-put proc :ws-frag-chunks chunks)
                               (process-put proc :ws-frag-len new-len))))))))

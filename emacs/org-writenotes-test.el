@@ -481,5 +481,105 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
     (should (= 1.0 (org-writenotes--inline-scale 1000 nil)))
     (should-not (org-writenotes--inline-scale nil '(:max-width 760)))))
 
+;;; Security & JSON-RPC error codes
+
+(defun org-writenotes-test--rpc (proc request)
+  "Dispatch REQUEST plist on PROC and return the replies sent to PROC."
+  (let (sent)
+    (cl-letf (((symbol-function 'org-writenotes--ws-send-json)
+               (lambda (p payload) (when (eq p proc) (push payload sent)))))
+      (org-writenotes--handle-message proc (json-serialize request)))
+    (nreverse sent)))
+
+(defmacro org-writenotes-test--with-client (var &rest body)
+  "Bind VAR to an authenticated fake client process around BODY."
+  (declare (indent 1))
+  `(let ((,var (make-pipe-process :name "wn-test-client" :noquery t))
+         (org-writenotes--clients nil))
+     (unwind-protect
+         (progn (process-put ,var :authed t) ,@body)
+       (delete-process ,var))))
+
+(ert-deftest org-writenotes-test-handshake-origin-check ()
+  "Browser origins are refused unless allowed; native clients (no Origin) pass."
+  (let ((native "GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n")
+        (browser "GET / HTTP/1.1\r\nOrigin: https://evil.example\r\nSec-WebSocket-Key: abc\r\n\r\n"))
+    (let ((org-writenotes-allowed-origins nil))
+      (should (org-writenotes--handshake-origin-allowed-p native))
+      (should-not (org-writenotes--handshake-origin-allowed-p browser)))
+    (let ((org-writenotes-allowed-origins '("https://evil.example")))
+      (should (org-writenotes--handshake-origin-allowed-p browser)))))
+
+(ert-deftest org-writenotes-test-handshake-browser-connection-closed ()
+  "A WebSocket upgrade carrying a browser Origin is closed, not upgraded."
+  (let ((proc (make-pipe-process :name "wn-test-browser" :noquery t))
+        (org-writenotes-allowed-origins nil))
+    (unwind-protect
+        (progn
+          (org-writenotes--client-process-buffer
+           proc (concat "GET / HTTP/1.1\r\nOrigin: http://localhost:8000\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+          (should-not (process-get proc :ws-upgraded))
+          (should-not (process-live-p proc)))
+      (when (process-live-p proc) (delete-process proc)))))
+
+(ert-deftest org-writenotes-test-rpc-error-codes ()
+  "Unknown methods, missing auth and bad node paths get distinct error codes."
+  (org-writenotes-test--with-client proc
+    (let ((reply (car (org-writenotes-test--rpc
+                       proc '(:jsonrpc "2.0" :id 1 :method "no.such")))))
+      (should (= (plist-get (plist-get reply :error) :code) -32601)))
+    (let ((reply (car (org-writenotes-test--rpc
+                       proc '(:jsonrpc "2.0" :id 2 :method "node.get"
+                              :params (:nodeId "file:/etc/passwd::line:1"))))))
+      (should (= (plist-get (plist-get reply :error) :code) -32602)))
+    (process-put proc :authed nil)
+    (let ((reply (car (org-writenotes-test--rpc
+                       proc '(:jsonrpc "2.0" :id 3 :method "node.list")))))
+      (should (= (plist-get (plist-get reply :error) :code) -32001)))))
+
+(ert-deftest org-writenotes-test-locate-node-org-files-only ()
+  "Client node ids may only open absolute .org files; Emacs-internal lookups are unchanged."
+  (let ((txt (make-temp-file "org-wn-test-" nil ".txt" "* Heading\n")))
+    (unwind-protect
+        (let ((id (format "file:%s::line:1" txt)))
+          (let ((org-writenotes--in-rpc-client 'client))
+            (should-error (org-writenotes--locate-node id)
+                          :type 'org-writenotes-rpc-error)
+            (should-error (org-writenotes--locate-node "file:notes.org::line:1")
+                          :type 'org-writenotes-rpc-error))
+          (let ((org-writenotes--in-rpc-client nil)
+                (loc nil))
+            (unwind-protect
+                (should (setq loc (org-writenotes--locate-node id)))
+              (when loc (kill-buffer (car loc))))))
+      (delete-file txt))))
+
+(ert-deftest org-writenotes-test-execute-code-block-honors-confirm ()
+  "`node.executeCodeBlock' runs with the user's `org-confirm-babel-evaluate'."
+  (let ((org-file (make-temp-file "org-wn-test-" nil ".org"
+                                  "* Code\n#+BEGIN_SRC emacs-lisp\n(+ 1 2)\n#+END_SRC\n"))
+        (org-confirm-babel-evaluate 'user-setting)
+        seen)
+    (unwind-protect
+        (cl-letf (((symbol-function 'org-babel-execute-src-block)
+                   (lambda (&rest _) (setq seen org-confirm-babel-evaluate))))
+          (org-writenotes--handle-execute-code-block
+           `((nodeId . ,(format "file:%s::line:1" org-file)) (startLine . 2)))
+          (should (eq seen 'user-setting)))
+      (when-let* ((buf (find-buffer-visiting org-file)))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (delete-file org-file))))
+
+(ert-deftest org-writenotes-test-message-caches-do-not-outlive-dispatch ()
+  "Per-message JSON and per-broadcast frame caches are gone afterwards."
+  (org-writenotes-test--with-client proc
+    (org-writenotes-test--rpc proc '(:jsonrpc "2.0" :id 1 :method "ink.laser"))
+    (should (null org-writenotes--rpc-json-cache))
+    (setq org-writenotes--clients (list proc))
+    (org-writenotes--broadcast-notification "emacs.themeChanged" '(:isDark t))
+    (should (null org-writenotes--ws-frame-cache))))
+
 (provide 'org-writenotes-test)
 ;;; org-writenotes-test.el ends here

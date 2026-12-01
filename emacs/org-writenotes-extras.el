@@ -328,7 +328,7 @@ PROC is the client process and MSG-TEXT the raw message."
            (when id
              (org-writenotes--ws-send-json
               proc `(:jsonrpc "2.0" :id ,id
-                     :error (:code -32603 :message ,(error-message-string err)))))))))
+                     :error ,(org-writenotes--rpc-error-object err))))))))
      ((equal method "session.hello")
       (if (>= (or (process-get proc 'auth-failures) 0) org-writenotes-max-auth-failures)
           (progn
