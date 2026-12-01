@@ -572,6 +572,19 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
         (kill-buffer buf))
       (delete-file org-file))))
 
+(ert-deftest org-writenotes-test-register-rpc-method ()
+  "Methods added to the table are dispatched with params and the calling client."
+  (let ((org-writenotes-rpc-methods (copy-alist org-writenotes-rpc-methods)))
+    (org-writenotes-register-rpc-method
+     "test.echo" (lambda (params)
+                   `(:echo ,(alist-get 'x params)
+                     :fromClient ,(if org-writenotes--in-rpc-client t :false))))
+    (org-writenotes-test--with-client proc
+      (let ((reply (car (org-writenotes-test--rpc
+                         proc '(:jsonrpc "2.0" :id 7 :method "test.echo"
+                                :params (:x 42))))))
+        (should (equal (plist-get reply :result) '(:echo 42 :fromClient t)))))))
+
 (ert-deftest org-writenotes-test-message-caches-do-not-outlive-dispatch ()
   "Per-message JSON and per-broadcast frame caches are gone afterwards."
   (org-writenotes-test--with-client proc
