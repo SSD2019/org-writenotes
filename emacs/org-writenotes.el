@@ -114,7 +114,7 @@ When FORCE is nil, skips redundant refreshes if the theme payload has not change
             (when (and (derived-mode-p 'org-mode)
                        (get-buffer-window buf 'visible))
               (setq org-writenotes--buffer-theme-payload payload)
-              (ignore-errors (org-display-inline-images t t))))))))
+              (ignore-errors (org-writenotes--display-inline-images t t))))))))
   (when (called-interactively-p 'interactive)
     (message "[Org-WriteNotes] Enabled inline .svgz rendering.")))
 
@@ -194,10 +194,7 @@ When FORCE is nil, skips redundant refreshes if the theme payload has not change
     ;; Bind persistently so the hello handler enforces the session token.
     (setq org-writenotes-host "0.0.0.0")
     (org-writenotes-start-server))
-  (let* ((lan-ip (string-trim
-                  (shell-command-to-string
-                   "hostname -I 2>/dev/null | awk '{print $1}'")))
-         (ip (if (string-empty-p lan-ip) "127.0.0.1" lan-ip))
+  (let* ((ip (or (org-writenotes--detect-lan-ip) "127.0.0.1"))
          (ws-url (format "ws://%s:%d" ip org-writenotes-port))
          (qr-json (json-serialize
                    `(:v 1 :url ,ws-url :token ,(or org-writenotes--session-token ""))))
@@ -218,9 +215,10 @@ When FORCE is nil, skips redundant refreshes if the theme payload has not change
 
 (defun org-writenotes--refile-advice (orig-fun &rest args)
   "Keep the tablet's active node in sync when ORIG-FUN (`org-refile') moves it.
-A refile changes the node id (file and/or line), so pending sketch commits
-from the tablet would otherwise be resolved against the previous location.
-The heading is given a stable :ID: before the move and the new id is pushed after."
+ARGS are passed to ORIG-FUN unchanged.  A refile changes the node id
+\(file and/or line), so pending sketch commits from the tablet would
+otherwise be resolved against the previous location.  The heading is
+given a stable :ID: before the move and the new id is pushed after."
   (let ((src-id (and org-writenotes--clients
                      (derived-mode-p 'org-mode)
                      org-writenotes--active-node-id
@@ -473,7 +471,7 @@ connected tablet for stylus annotation."
                                 (match-string 1 nid) (match-string 2 nid) ntitle)))))
             (insert (format "  [[file:%s]]\n\n" fpath)))))
       (goto-char (point-min))
-      (ignore-errors (org-display-inline-images t t))
+      (ignore-errors (org-writenotes--display-inline-images t t))
       (read-only-mode 1))
     (pop-to-buffer buf)))
 

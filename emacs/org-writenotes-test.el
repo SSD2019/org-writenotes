@@ -572,6 +572,25 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
         (kill-buffer buf))
       (delete-file org-file))))
 
+(ert-deftest org-writenotes-test-subheading-ids-match-line-numbers ()
+  "Incrementally counted child line ids equal a fresh per-heading lookup."
+  (with-temp-buffer
+    (setq buffer-file-name "/tmp/org-wn-subheadings.org")
+    (insert "* Parent\ntext\n** A\nbody\n\n** B\n*** deep\n** C\n"
+            ":PROPERTIES:\n:ID: cid\n:END:\nend\n** D\n")
+    (org-mode)
+    (goto-char (point-min))
+    (let ((got (mapcar (lambda (k) (plist-get k :nodeId))
+                       (org-writenotes--extract-direct-subheadings (point) (point-max) 1)))
+          (want (let (acc)
+                  (goto-char (point-min))
+                  (while (re-search-forward "^\\*\\* " nil t)
+                    (push (org-writenotes--node-id-at-point) acc))
+                  (nreverse acc))))
+      (should (= (length got) 4))
+      (should (equal got want)))
+    (set-buffer-modified-p nil)))
+
 (ert-deftest org-writenotes-test-register-rpc-method ()
   "Methods added to the table are dispatched with params and the calling client."
   (let ((org-writenotes-rpc-methods (copy-alist org-writenotes-rpc-methods)))

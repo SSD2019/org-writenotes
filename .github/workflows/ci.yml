@@ -21,6 +21,13 @@ jobs:
             -l emacs/org-writenotes-test.el \
             -l emacs/org-writenotes-extras-test.el \
             -f ert-run-tests-batch-and-exit
+      - name: Byte-compile (warnings are errors)
+        run: |
+          for f in $(ls emacs/org-writenotes*.el | grep -v -- '-test\.el$'); do
+            emacs -Q -batch -L emacs \
+              --eval '(setq byte-compile-warnings (quote (not docstrings)) byte-compile-error-on-warn t)' \
+              -f batch-byte-compile "$f" || exit 1
+          done
       - name: Checkdoc
         run: |
           emacs -Q -batch -L emacs --eval '(require (quote checkdoc))' \

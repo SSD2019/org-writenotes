@@ -50,7 +50,7 @@
   "Try to parse a single RFC 6455 frame from unibyte BUFFER-BYTES.
 Returns `(opcode payload remaining-bytes fin)', `too-large' if the declared
 payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
-  (setq buffer-bytes (string-as-unibyte buffer-bytes))
+  (setq buffer-bytes (org-writenotes--unibyte buffer-bytes))
   (let ((total (length buffer-bytes)))
     (when (>= total 2)
       (let* ((b0 (logand (aref buffer-bytes 0) #xff))

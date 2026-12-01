@@ -18,13 +18,13 @@
   (let ((org-writenotes--rpc-json-cache (cons nil nil)))
     (org-writenotes--dispatch-rpc proc text)))
 
-(defun org-writenotes--register-client (proc)
-  "Add authenticated PROC to the broadcast list and push the active node to it."
-  (cl-pushnew proc org-writenotes--clients)
-  (message "[Org-WriteNotes] Tablet connected!")
+(defun org-writenotes--greet-client (proc)
+  "Announce newly authenticated PROC and push the active node to it.
+Runs from a timer just after `session.hello' has been answered, so the
+hello reply reaches the client before the first `emacs.focusNode'."
+  (when (process-live-p proc)
+    (message "[Org-WriteNotes] Tablet connected!"))
   (when (and org-writenotes--active-node-id (process-live-p proc))
-    (unless (process-get proc 'active-node)
-      (process-put proc 'active-node org-writenotes--active-node-id))
     (let ((loc (org-writenotes--locate-node org-writenotes--active-node-id)))
       (when loc
         (org-writenotes--with-node loc
@@ -52,7 +52,7 @@
       (when (and org-writenotes--active-node-id
                  (not (process-get proc 'active-node)))
         (process-put proc 'active-node org-writenotes--active-node-id)))
-    (run-at-time 0 nil #'org-writenotes--register-client proc)
+    (run-at-time 0 nil #'org-writenotes--greet-client proc)
     `(:emacsVersion ,emacs-version
       :orgVersion ,(org-version)
       :imageDir ,org-writenotes-image-dir
@@ -166,7 +166,7 @@ returns the result plist.  Add methods with `org-writenotes-register-rpc-method'
   "Network filter for WebSocket handshake and frame decoding on PROC.
 CHUNK is the newly received data.  Incoming chunks are queued until the
 current frame is complete, so large frames are joined once, not per chunk."
-  (let* ((chunk (string-as-unibyte chunk))
+  (let* ((chunk (org-writenotes--unibyte chunk))
          (pending (process-get proc :recv-chunks))
          (total (+ (or (process-get proc :recv-len) 0) (length chunk)))
          (need (process-get proc :recv-need)))
@@ -196,7 +196,7 @@ current frame is complete, so large frames are joined once, not per chunk."
                             "Connection: Upgrade\r\n"
                             (format "Sec-WebSocket-Accept: %s\r\n\r\n" accept))))
                 (process-put proc :ws-upgraded t)
-                (setq buf (string-as-unibyte rest))
+                (setq buf (org-writenotes--unibyte rest))
                 (process-send-string proc resp))
             (delete-process proc))))
       (when (and (not (process-get proc :ws-upgraded)) (> (length buf) 16384))
@@ -218,7 +218,7 @@ current frame is complete, so large frames are joined once, not per chunk."
                     (payload (nth 1 decoded))
                     (rem (nth 2 decoded))
                     (fin (nth 3 decoded)))
-                (setq buf (string-as-unibyte rem))
+                (setq buf (org-writenotes--unibyte rem))
                 (cond
                  ((= opcode 1) ;; Text frame
                   (if fin
@@ -235,7 +235,12 @@ current frame is complete, so large frames are joined once, not per chunk."
                       (progn
                         (process-put proc :ws-frag-opcode nil)
                         (process-put proc :ws-frag-chunks nil)
-                        (process-put proc :ws-frag-len 0))
+                        (process-put proc :ws-frag-len 0)
+                        ;; The protocol is JSON text; say so once per client.
+                        (unless (process-get proc :warned-binary)
+                          (process-put proc :warned-binary t)
+                          (message "[Org-WriteNotes] Ignored %d-byte binary frame from %s (expected JSON text)"
+                                   (length payload) (process-name proc))))
                     (process-put proc :ws-frag-opcode 2)
                     (process-put proc :ws-frag-chunks (list payload))
                     (process-put proc :ws-frag-len (length payload))))
@@ -269,7 +274,7 @@ current frame is complete, so large frames are joined once, not per chunk."
                   (delete-process proc)
                   (setq continue nil))
                  ((= opcode 9) ;; Ping -> Pong (echo unibyte payload, max 125 bytes per RFC 6455)
-                  (let* ((raw-pong (string-as-unibyte payload))
+                  (let* ((raw-pong (org-writenotes--unibyte payload))
                          (pong-bytes (if (> (length raw-pong) 125)
                                          (substring raw-pong 0 125)
                                        raw-pong))

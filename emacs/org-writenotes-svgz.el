@@ -25,7 +25,7 @@
         (write-region-inhibit-fsync t))
     (with-temp-buffer
       (set-buffer-multibyte nil)
-      (insert (string-as-unibyte raw-bytes))
+      (insert (org-writenotes--unibyte raw-bytes))
       (write-region (point-min) (point-max) filepath nil 'silent))))
 
 (defun org-writenotes--read-raw-bytes (filepath)
@@ -272,7 +272,7 @@ PROPS are the `create-image' arguments.  Colors adapt to the theme and
                                    org-writenotes--last-theme-payload)))
               (setq org-writenotes--buffer-theme-payload
                     org-writenotes--last-theme-payload)
-              (ignore-errors (org-display-inline-images t t)))))))))
+              (ignore-errors (org-writenotes--display-inline-images t t)))))))))
 
 (defun org-writenotes--refresh-inline-image (&optional saved-path)
   "Refresh inline images in visible Org buffers.
@@ -300,7 +300,7 @@ matching that specific file instead of flushing the global image cache."
               (if (not abs-saved)
                   (progn
                     (setq org-writenotes--buffer-theme-payload payload)
-                    (ignore-errors (org-display-inline-images t t)))
+                    (ignore-errors (org-writenotes--display-inline-images t t)))
                 (let ((matched-ov nil)
                       (buf-dir (if (buffer-file-name)
                                    (file-name-directory (buffer-file-name))
@@ -320,13 +320,13 @@ matching that specific file instead of flushing the global image cache."
                               (let ((disp (overlay-get ov 'display)))
                                 (when (and (consp disp) (eq (car disp) 'image))
                                   (ignore-errors (image-flush disp)))))
-                            (ignore-errors (org-display-inline-images t t ov-beg ov-end)))))))
+                            (ignore-errors (org-writenotes--display-inline-images t t ov-beg ov-end)))))))
                   (unless matched-ov
                     (save-excursion
                       (goto-char (point-min))
                       (while (search-forward bare-saved nil t)
                         (ignore-errors
-                          (org-display-inline-images
+                          (org-writenotes--display-inline-images
                            t t (line-beginning-position) (line-end-position)))))))))))))
     (when abs-saved
       (redisplay))))

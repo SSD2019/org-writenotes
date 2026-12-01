@@ -242,6 +242,20 @@ TrOCR-compatible Hugging Face id or local path.  A model is downloaded on first 
   (when (and (consp loc) (markerp (cdr loc)))
     (set-marker (cdr loc) nil)))
 
+(defun org-writenotes--unibyte (string)
+  "Return STRING as a unibyte string of its bytes.
+Raw-byte characters in a multibyte STRING become the bytes they stand for."
+  (if (multibyte-string-p string)
+      (encode-coding-string string 'utf-8-emacs t)
+    string))
+
+(defun org-writenotes--display-inline-images (&rest args)
+  "Show inline images, passing ARGS to the preview function of this Org.
+Uses `org-link-preview-region' (Org 9.8+), else `org-display-inline-images'."
+  (if (fboundp 'org-link-preview-region)
+      (apply #'org-link-preview-region args)
+    (with-no-warnings (apply #'org-display-inline-images args))))
+
 (defmacro org-writenotes--with-node (loc &rest body)
   "Run BODY in the buffer of LOC, widened, with point at its marker.
 LOC is a `(buffer . marker)' pair from `org-writenotes--locate-node'.

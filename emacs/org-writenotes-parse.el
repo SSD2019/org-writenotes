@@ -150,7 +150,11 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
     (forward-line 1)
     (let ((children nil)
           (target-level (1+ (or parent-level 1)))
-          (lim (max (point) (min (point-max) (or sub-end (point-max))))))
+          (lim (max (point) (min (point-max) (or sub-end (point-max)))))
+          ;; Track line numbers incrementally: `line-number-at-pos' per child
+          ;; rescans from the buffer start, which is quadratic on big files.
+          (line-pos (line-beginning-position))
+          (line-num (line-number-at-pos)))
       (while (and (< (point) lim)
                   (re-search-forward org-heading-regexp lim t))
         (save-excursion
@@ -169,7 +173,10 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
                                    "" raw-title))
                      (prog (when (string-match "\\[\\([0-9]+/[0-9]+\\|[0-9]+%\\)\\]" raw-title)
                              (match-string 1 raw-title)))
-                     (nid (org-writenotes--node-id-at-point))
+                     (nid (progn
+                            (setq line-num (+ line-num (count-lines line-pos c-beg))
+                                  line-pos c-beg)
+                            (org-writenotes--node-id-at-point nil line-num)))
                      (sketches (org-writenotes--count-sketches-in-region c-beg c-body-end)))
                 (push `(:nodeId ,nid
                         :level ,lvl
