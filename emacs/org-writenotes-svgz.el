@@ -14,7 +14,7 @@
 (declare-function zlib-decompress-region "decompress.c" (start end &optional allow-partial))
 
 (defun org-writenotes--gzip-bytes-p (bytes)
-  "Return non-nil if unibyte string BYTES starts with the gzip magic (0x1f 0x8b)."
+  "Return non-nil if unibyte string BYTES begins with the gzip magic (0x1f 0x8b)."
   (and (stringp bytes)
        (>= (length bytes) 2)
        (= (aref bytes 0) #x1f)

@@ -624,7 +624,7 @@ PROC is the client process and MSG-TEXT the raw JSON-RPC message."
 (advice-add 'org-writenotes--dispatch-rpc :around #'org-writenotes--presence-around)
 
 (defun org-writenotes--presence-sentinel (proc _event)
-  "Update presence after client process PROC changes state."
+  "Update presence after a state change of client process PROC."
   (unless (process-live-p proc)
     (process-put proc 'presence-ok nil)
     (run-at-time 0 nil #'org-writenotes--broadcast-presence)))

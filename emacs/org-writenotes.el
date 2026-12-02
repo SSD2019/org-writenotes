@@ -214,7 +214,7 @@ When FORCE is nil, skip the refresh if the theme payload has not changed."
     (pop-to-buffer buf)))
 
 (defun org-writenotes--refile-advice (orig-fun &rest args)
-  "Keep the tablet's active node in sync when ORIG-FUN (`org-refile') moves it.
+  "Keep the tablet's active node in sync when ORIG-FUN (`org-refile') relocates it.
 ARGS are passed to ORIG-FUN unchanged.  A refile changes the node id
 \(file and/or line), so pending sketch commits from the tablet would
 otherwise be resolved against the previous location.  The heading is

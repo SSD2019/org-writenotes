@@ -31,5 +31,5 @@ jobs:
       - name: Checkdoc
         run: |
           emacs -Q -batch -L emacs --eval '(require (quote checkdoc))' \
-            --eval '(setq checkdoc-diagnostic-buffer "*chk*")' \
+            --eval '(setq checkdoc-diagnostic-buffer "*chk*" checkdoc-verb-check-experimental-flag t)' \
             --eval '(progn (dolist (f (seq-remove (lambda (f) (string-suffix-p "-test.el" f)) (file-expand-wildcards "emacs/org-writenotes*.el"))) (checkdoc-file f)) (when (get-buffer "*Warnings*") (kill-emacs 1)))'

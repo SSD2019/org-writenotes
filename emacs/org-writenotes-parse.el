@@ -729,7 +729,7 @@ Defaults to today."
     (calendar-current-date)))
 
 (defun org-writenotes--collect-agenda-nodes (&optional query date-str)
-  "Collect the nodes Emacs' own day agenda shows for DATE-STR (default today).
+  "Collect the nodes of Emacs' own day agenda for DATE-STR (default today).
 Uses `org-agenda-get-day-entries' over `org-agenda-files', so overdue
 SCHEDULED items, DEADLINE warnings and the user's skip settings apply.
 Optional QUERY filters the results by title."

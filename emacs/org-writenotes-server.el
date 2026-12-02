@@ -340,7 +340,7 @@ When VERBOSE is non-nil, report the outcome."
         (error nil)))))
 
 (defun org-writenotes--adb-watchdog-tick ()
-  "Keep `adb reverse' active while the server runs and no client is connected."
+  "Keep `adb reverse' active while the server is up and no client is connected."
   (setq org-writenotes--clients
         (cl-remove-if-not #'process-live-p org-writenotes--clients))
   (when (and org-writenotes--server-proc
