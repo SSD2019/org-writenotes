@@ -251,6 +251,8 @@
     (let* ((org-file (expand-file-name "linux-test.org" d))
            (svgz-file (expand-file-name "writenotes/sketch1.svgz" d))
            (spawned-args nil)
+           ;; Any executable passes the launcher check; `start-process' is stubbed.
+           (org-writenotes-linux-command (expand-file-name invocation-name invocation-directory))
            (dummy-proc (make-pipe-process :name "wn-linux-test" :noquery t)))
       (unwind-protect
           (progn

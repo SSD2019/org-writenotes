@@ -26,11 +26,11 @@
         (progn
           (org-writenotes--create-blank-svgz tmp-file 1200 600 0 40)
           (should (file-exists-p tmp-file))
-          (let ((svg (with-temp-buffer
-                       (set-buffer-multibyte nil)
-                       (insert-file-contents-literally tmp-file)
-                       (when (zlib-decompress-region (point-min) (point-max))
-                         (buffer-string)))))
+          ;; The file is gzip; read it back through the package's own reader,
+          ;; which falls back to the gzip program when Emacs lacks zlib.
+          (should (org-writenotes--gzip-bytes-p
+                   (org-writenotes--read-raw-bytes tmp-file)))
+          (let ((svg (org-writenotes--read-svgz-xml tmp-file)))
             (should (stringp svg))
             (should (string-match "viewBox=\"0 0 1200 600\"" svg))))
       (when (file-exists-p tmp-file)
@@ -321,7 +321,10 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
   "Nothing runs while Emacs is in use, however old the queued commit is."
   (org-writenotes-test--with-ocr-sketch (org-file node-id svgz)
       "* Sketch node\n[[file:./writenotes/sketch.svgz]]\n"
-    (let ((calls 0))
+    (let ((calls 0)
+          ;; `ocr-run-now' checks the interpreter exists; any executable will do,
+          ;; since the helper itself is stubbed below.
+          (org-writenotes-ocr-python (expand-file-name invocation-name invocation-directory)))
       (cl-letf (((symbol-function 'org-writenotes--idle-seconds) (lambda () 1))
                 ((symbol-function 'org-writenotes--ocr-run-helper)
                  (lambda (_bytes callback) (cl-incf calls) (funcall callback "x"))))
