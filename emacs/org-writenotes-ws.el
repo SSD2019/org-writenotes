@@ -48,7 +48,7 @@
 
 (defun org-writenotes--ws-try-decode-frame (buffer-bytes)
   "Try to parse a single RFC 6455 frame from unibyte BUFFER-BYTES.
-Returns `(opcode payload remaining-bytes fin)', `too-large' if the declared
+Returns `(opcode payload remaining-bytes fin masked)', `too-large' if the declared
 payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
   (setq buffer-bytes (org-writenotes--unibyte buffer-bytes))
   (let ((total (length buffer-bytes)))
@@ -120,7 +120,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                           (decode-coding-string unmasked 'utf-8)
                         unmasked)
                       rest
-                      fin))))))))))
+                      fin
+                      masked))))))))))
 
 (defun org-writenotes--ws-send-json (proc payload-plist)
   "Serialize PAYLOAD-PLIST to JSON and send over WebSocket PROC."

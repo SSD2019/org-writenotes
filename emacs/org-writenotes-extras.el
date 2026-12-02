@@ -289,7 +289,7 @@ PARAMS is the RPC parameter alist."
 (advice-add 'org-writenotes--handle-ink-commit :around
             #'org-writenotes--ink-commit-around)
 
-;;; A4 / A6 + new RPC methods via dispatch advice --------------------------------
+;;; A4 / A6: extra RPC methods and session.hello extensions ---------------------
 
 (defconst org-writenotes--extra-rpc-methods
   `(("ink.history" . org-writenotes--handle-ink-history)
@@ -300,64 +300,49 @@ PARAMS is the RPC parameter alist."
     ("presence.list" . org-writenotes--handle-presence-list))
   "Additional JSON-RPC methods handled by this module.")
 
+(dolist (entry org-writenotes--extra-rpc-methods)
+  (org-writenotes-register-rpc-method (car entry) (cdr entry)))
+
 (defun org-writenotes--dispatch-rpc-around (orig proc msg-text)
-  "Handle extra methods and augment `session.hello' before calling ORIG.
-PROC is the client process and MSG-TEXT the raw message."
+  "Extend `session.hello' before calling ORIG.
+PROC is the client process and MSG-TEXT the raw message.  Adds the
+protocol version and capabilities to the hello reply, and disconnects a
+client after `org-writenotes-max-auth-failures' failed hellos."
   (let* ((req (ignore-errors (org-writenotes--read-rpc-json msg-text)))
          (id (alist-get 'id req))
          (method (alist-get 'method req))
-         (params (alist-get 'params req))
-         (extra (assoc method org-writenotes--extra-rpc-methods)))
+         (params (alist-get 'params req)))
     (cond
-     ((and extra (not (process-get proc :authed)))
+     ((not (equal method "session.hello"))
+      (funcall orig proc msg-text))
+     ((>= (or (process-get proc 'auth-failures) 0) org-writenotes-max-auth-failures)
       (when id
         (org-writenotes--ws-send-json
          proc `(:jsonrpc "2.0" :id ,id
-                :error (:code -32001 :message "Not authenticated: send session.hello first")))))
-     (extra
-      (let ((org-writenotes--in-rpc-client proc)
-            (param-node (and (listp params) (alist-get 'nodeId params))))
-        (when (and (processp proc) (stringp param-node))
-          (process-put proc 'active-node param-node))
-        (condition-case err
-            (let ((res (funcall (cdr extra) params)))
-              (when id
-                (org-writenotes--ws-send-json
-                 proc `(:jsonrpc "2.0" :id ,id :result ,res))))
-          (error
-           (when id
-             (org-writenotes--ws-send-json
-              proc `(:jsonrpc "2.0" :id ,id
-                     :error ,(org-writenotes--rpc-error-object err))))))))
-     ((equal method "session.hello")
-      (if (>= (or (process-get proc 'auth-failures) 0) org-writenotes-max-auth-failures)
-          (progn
-            (when id
-              (org-writenotes--ws-send-json
-               proc `(:jsonrpc "2.0" :id ,id
-                      :error (:code -32001 :message "Too many failed authentication attempts"))))
-            (when (processp proc)
-              (delete-process proc)))
-        (when (processp proc)
-          (process-put proc 'client-protocol (alist-get 'protocolVersion params)))
-        (cl-letf* ((send (symbol-function 'org-writenotes--ws-send-json))
-                   ((symbol-function 'org-writenotes--ws-send-json)
-                    (lambda (p payload)
-                      (let ((res (plist-get payload :result)))
-                        (when res
-                          (setq payload
-                                (plist-put payload :result
-                                           (append res
-                                                   `(:protocolVersion ,org-writenotes-protocol-version
-                                                     :capabilities ,org-writenotes--capabilities))))))
-                      (funcall send p payload))))
-          (funcall orig proc msg-text))
-        (when (and (processp proc) (not (process-get proc :authed)))
-          (let ((fails (1+ (or (process-get proc 'auth-failures) 0))))
-            (process-put proc 'auth-failures fails)
-            (when (>= fails org-writenotes-max-auth-failures)
-              (delete-process proc))))))
-     (t (funcall orig proc msg-text)))))
+                :error (:code ,org-writenotes-rpc-unauthenticated
+                        :message "Too many failed authentication attempts"))))
+      (when (processp proc)
+        (delete-process proc)))
+     (t
+      (when (processp proc)
+        (process-put proc 'client-protocol (alist-get 'protocolVersion params)))
+      (cl-letf* ((send (symbol-function 'org-writenotes--ws-send-json))
+                 ((symbol-function 'org-writenotes--ws-send-json)
+                  (lambda (p payload)
+                    (let ((res (plist-get payload :result)))
+                      (when res
+                        (setq payload
+                              (plist-put payload :result
+                                         (append res
+                                                 `(:protocolVersion ,org-writenotes-protocol-version
+                                                   :capabilities ,org-writenotes--capabilities))))))
+                    (funcall send p payload))))
+        (funcall orig proc msg-text))
+      (when (and (processp proc) (not (process-get proc :authed)))
+        (let ((fails (1+ (or (process-get proc 'auth-failures) 0))))
+          (process-put proc 'auth-failures fails)
+          (when (>= fails org-writenotes-max-auth-failures)
+            (delete-process proc))))))))
 
 (advice-add 'org-writenotes--dispatch-rpc :around
             #'org-writenotes--dispatch-rpc-around)

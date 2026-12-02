@@ -209,7 +209,12 @@ current frame is complete, so large frames are joined once, not per chunk."
             (cond
              ((not decoded)
               (setq continue nil))
-             ((eq decoded 'too-large)
+             ((or (eq decoded 'too-large)
+                  ;; RFC 6455 5.1: a server must close on an unmasked client frame.
+                  (not (nth 4 decoded)))
+              (unless (eq decoded 'too-large)
+                (message "[Org-WriteNotes] Closing %s: client sent an unmasked frame"
+                         (process-name proc)))
               (setq org-writenotes--clients (delq proc org-writenotes--clients))
               (delete-process proc)
               (setq continue nil))

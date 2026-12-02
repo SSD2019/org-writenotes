@@ -229,7 +229,12 @@
       (should (plist-get (car sent) :error))
       (setq sent nil)
       (org-writenotes--dispatch-rpc 'fake "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"presence.list\"}")
-      (should (plist-get (car sent) :error)))))
+      (should (equal (plist-get (plist-get (car sent) :error) :code) -32001)))))
+
+(ert-deftest org-writenotes-extras-methods-in-rpc-table ()
+  "Every extras method is dispatched through the core method table."
+  (dolist (entry org-writenotes--extra-rpc-methods)
+    (should (eq (cdr (assoc (car entry) org-writenotes-rpc-methods)) (cdr entry)))))
 
 (ert-deftest org-writenotes-extras-ws-frame-needed ()
   (let ((frame (org-writenotes--ws-encode-frame (make-string 300 ?a))))

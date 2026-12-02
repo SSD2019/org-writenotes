@@ -591,6 +591,33 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
       (should (equal got want)))
     (set-buffer-modified-p nil)))
 
+(defun org-writenotes-test--masked-frame (text)
+  "Encode TEXT as a masked client text frame (payload under 126 bytes)."
+  (let* ((payload (encode-coding-string text 'utf-8))
+         (mask (unibyte-string 1 2 3 4))
+         (masked (apply #'unibyte-string
+                        (cl-loop for i from 0 below (length payload)
+                                 collect (logxor (aref payload i) (aref mask (logand i 3)))))))
+    (concat (unibyte-string #x81 (logior #x80 (length payload))) mask masked)))
+
+(ert-deftest org-writenotes-test-client-frames-must-be-masked ()
+  "Masked client frames are dispatched; an unmasked one closes the connection."
+  (org-writenotes-test--with-client proc
+    (process-put proc :ws-upgraded t)
+    (let (sent)
+      (cl-letf (((symbol-function 'org-writenotes--ws-send-json)
+                 (lambda (_p payload) (push payload sent))))
+        (org-writenotes--client-process-buffer
+         proc (org-writenotes-test--masked-frame
+               "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ink.laser\"}"))
+        (should (equal (plist-get (car sent) :id) 5))
+        (should (process-live-p proc))
+        (org-writenotes--client-process-buffer
+         proc (org-writenotes--ws-encode-frame
+               "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ink.laser\"}"))
+        (should (= (length sent) 1))
+        (should-not (process-live-p proc))))))
+
 (ert-deftest org-writenotes-test-register-rpc-method ()
   "Methods added to the table are dispatched with params and the calling client."
   (let ((org-writenotes-rpc-methods (copy-alist org-writenotes-rpc-methods)))
