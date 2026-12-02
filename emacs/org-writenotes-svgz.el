@@ -11,14 +11,14 @@
 (require 'org-writenotes-theme)
 
 (defun org-writenotes--gzip-bytes-p (bytes)
-  "Return non-nil if unibyte string BYTES begins with the gzip magic header (0x1f 0x8b)."
+  "Return non-nil if unibyte string BYTES starts with the gzip magic (0x1f 0x8b)."
   (and (stringp bytes)
        (>= (length bytes) 2)
        (= (aref bytes 0) #x1f)
        (= (aref bytes 1) #x8b)))
 
 (defun org-writenotes--write-raw-bytes (filepath raw-bytes)
-  "Write unibyte RAW-BYTES directly to FILEPATH, bypassing `jka-compr' auto-compression."
+  "Write unibyte RAW-BYTES to FILEPATH, bypassing `jka-compr' auto-compression."
   (remhash (expand-file-name filepath) org-writenotes--svgz-cache)
   (let ((file-name-handler-alist nil)
         (coding-system-for-write 'no-conversion)
@@ -86,7 +86,7 @@ repairs the file on disk to single-gzipped `.svgz'."
       (base64-encode-string (org-writenotes--read-raw-bytes filepath) t))))
 
 (defun org-writenotes--read-svgz-xml (filepath)
-  "Read and decompress the `.svgz' file at FILEPATH, returning UTF-8 SVG XML or nil."
+  "Read and decompress the `.svgz' file FILEPATH; return its SVG XML or nil."
   (when (and (stringp filepath) (file-exists-p filepath))
     (cdr (ignore-errors (org-writenotes--read-and-repair-svgz filepath)))))
 
@@ -233,7 +233,7 @@ PROPS are the `create-image' arguments.  Colors adapt to the theme and
     (apply orig-fun file-or-data type data-p props)))
 
 (defun org-writenotes--org-export-unpack-svgz (backend)
-  "Unpack `.svgz' links to inline `<svg>' or `.svg' files during Org export for BACKEND."
+  "Unpack `.svgz' links to inline `<svg>' or `.svg' files for export to BACKEND."
   (when (memq backend '(html latex md))
     (let ((inline-html (if (boundp 'org-writenotes-html-inline-svgz)
                            org-writenotes-html-inline-svgz

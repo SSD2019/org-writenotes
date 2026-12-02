@@ -150,7 +150,7 @@
     (looking-at checkbox-re)))
 
 (defun org-writenotes--handle-update-checklist-item (params)
-  "Update text, state, or indentation/order of a checklist item specified by PARAMS.
+  "Update the text, state, indentation or order of the checklist item in PARAMS.
 Supports:
 - `text': new item text
 - `state': \"checked\" | \"unchecked\" | \"partial\"
@@ -218,7 +218,7 @@ Supports:
       (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-execute-code-block (params)
-  "Execute the Org Babel source block at `startLine' in the node specified by PARAMS."
+  "Execute the Org Babel source block at `startLine' in the node named by PARAMS."
   (let* ((node-id (alist-get 'nodeId params))
          (start-line (alist-get 'startLine params))
          (loc (org-writenotes--locate-node node-id)))
@@ -400,7 +400,7 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
       (org-writenotes--release-loc loc))))
 
 (defun org-writenotes--handle-list-gallery (_params)
-  "Scan `.org' buffers and `org-writenotes-image-dir' to list `.svgz' sketches with metadata."
+  "List `.svgz' sketches with metadata from Org buffers and the image directory."
   (let* ((ref-map (make-hash-table :test 'equal))
          (items nil))
     ;; Scan open Org buffers for sketch links -> parent node metadata (read-only)
@@ -505,7 +505,7 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
       (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-update-header (params)
-  "Update TODO keyword, priority, title, tags, scheduled, or deadline of the Org node in PARAMS."
+  "Update the TODO, priority, title, tags, schedule or deadline named in PARAMS."
   (let* ((node-id (alist-get 'nodeId params))
          (has-todo (assq 'todoKeyword params))
          (todo (alist-get 'todoKeyword params))
@@ -553,7 +553,7 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
       (org-writenotes--parse-subtree-at-point))))
 
 (defun org-writenotes--handle-update-paragraph (params)
-  "Replace paragraph text starting at `startLine' in the Org node specified by PARAMS."
+  "Replace the paragraph at `startLine' in the Org node named by PARAMS."
   (let* ((node-id (alist-get 'nodeId params))
          (start-line (alist-get 'startLine params))
          (end-line (alist-get 'endLine params))
@@ -623,9 +623,12 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
 (defun org-writenotes--handle-insert-ink-block (params)
   "Create a `.svgz' file in the common directory and link it into the Org node.
 PARAMS is the RPC parameter alist.  Supports positioning via:
-- `afterLine' (0 for top of node body, or line number after a block / checklist item)
-- `splitStartLine' + `splitEndLine' + `textBefore' + `textAfter' (to split a paragraph at cursor)
-- optional `fileName' (sanitized `.svgz'/`.svg' basename) for offline-created sketches."
+- `afterLine' (0 for top of node body, or the line number after a block or
+  checklist item)
+- `splitStartLine' + `splitEndLine' + `textBefore' + `textAfter' (to split a
+  paragraph at the cursor)
+- optional `fileName' (sanitized `.svgz'/`.svg' basename) for sketches created
+  offline."
   (let* ((node-id (alist-get 'nodeId params))
          (w (or (alist-get 'width params) org-writenotes-default-canvas-width))
          (h (or (alist-get 'height params) org-writenotes-default-canvas-height))
@@ -759,7 +762,8 @@ PARAMS is the RPC parameter alist.  Supports positioning via:
   "Delete an `.svgz' handwritten ink block from the Org node specified by PARAMS.
 PARAMS contains:
 - `nodeId': Org ID of the node
-- `fileName': The file name of the `.svgz' drawing (e.g. \"heading-timestamp.svgz\")
+- `fileName': The file name of the `.svgz' drawing
+  (e.g. \"heading-timestamp.svgz\")
 - `linkText': Optional exact link string originally extracted from buffer
 - `deleteFile': Non-nil (default t) to delete the physical file on disk."
   (let* ((node-id (alist-get 'nodeId params))

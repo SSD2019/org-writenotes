@@ -106,13 +106,16 @@ all clients; nil otherwise, so a mutated plist can never hit a stale frame.")
   "Optional `(B64 . BYTES)' pair so `ink.commit' decodes its payload once.")
 
 (defvar org-writenotes--svgz-cache (make-hash-table :test 'equal)
-  "Maps sketch path to `(STAT META BASE64)' so unchanged sketches are not re-encoded.")
+  "Map sketch path to `(STAT META BASE64)' so unchanged sketches aren't re-encoded.")
 
 (defvar org-writenotes--session-token nil
   "Random 256-bit hex authentication token for network pairing.")
 
 (defvar org-writenotes--active-node-id nil
   "Identifier (`file:<path>::<line-or-id>') of the currently focused Org node.")
+
+(defvar org-writenotes--pushed-history nil
+  "Recent history of pushed Org node summary plists (most recent first).")
 
 (defcustom org-writenotes-history-limit 50
   "Maximum number of pushed Org nodes to keep in history."
@@ -131,7 +134,8 @@ all clients; nil otherwise, so a mutated plist can never hit a stale frame.")
 
 (defcustom org-writenotes-inline-theme 'auto
   "Theme behavior for inline .svgz rendering in Emacs.
-- `auto': Adapt colors if Emacs background is dark (soft dark paper, light strokes)
+- `auto': Adapt colors if the Emacs background is dark
+  (soft dark paper, light strokes)
 - `paper': Always render as drawn (cream paper, dark ink)
 - `transparent': Remove paper background rect entirely."
   :type '(choice (const :tag "Auto-adapt to Emacs theme" auto)
@@ -141,7 +145,8 @@ all clients; nil otherwise, so a mutated plist can never hit a stale frame.")
 
 (defcustom org-writenotes-inline-max-width 760
   "Default maximum pixel width for inline `.svgz' images in Emacs buffers.
-Set to nil to render at native SVG width unless overridden by `#+ATTR_ORG: :width N'."
+Set to nil to render at native SVG width, unless overridden by
+`#+ATTR_ORG: :width N'."
   :type '(choice integer (const nil))
   :group 'org-writenotes)
 
@@ -151,14 +156,15 @@ Set to nil to render at native SVG width unless overridden by `#+ATTR_ORG: :widt
   :group 'org-writenotes)
 
 (defcustom org-writenotes-capture-file nil
-  "Optional default `.org' file path for quick-capture notes created from the tablet."
+  "Optional default `.org' file for quick-capture notes created on the tablet."
   :type '(choice file (const nil))
   :group 'org-writenotes)
 
 (defcustom org-writenotes-auto-sync-ocr-drawer nil
-  "If non-nil, automatically insert or update folded `:WRITENOTES_OCR:' drawers on ink commit.
-When nil (the default), drawing on canvas updates the `.svgz' file and inline preview
-without inserting `:WRITENOTES_OCR:' sections into the Org buffer unless an OCR drawer
+  "If non-nil, insert or update folded `:WRITENOTES_OCR:' drawers on ink commit.
+When nil (the default), drawing on canvas updates the `.svgz' file and
+inline preview without inserting `:WRITENOTES_OCR:' sections into the
+Org buffer unless an OCR drawer
 already exists under the sketch link."
   :type 'boolean
   :group 'org-writenotes)
@@ -180,7 +186,8 @@ processed only once Emacs has been idle, and the sketch left untouched, for
 
 (defcustom org-writenotes-ocr-python
   (expand-file-name "~/.cache/org-writenotes-ocr/venv/bin/python")
-  "Python interpreter, with torch, transformers and cairosvg, that runs the OCR helper."
+  "Python interpreter that runs the OCR helper.
+It needs torch, transformers and cairosvg installed."
   :type 'file
   :group 'org-writenotes)
 
@@ -200,7 +207,8 @@ processed only once Emacs has been idle, and the sketch left untouched, for
 (defcustom org-writenotes-ocr-model nil
   "TrOCR model the OCR helper loads, or nil for the helper's default.
 Pick one of the listed Hugging Face models, or choose Other and enter any
-TrOCR-compatible Hugging Face id or local path.  A model is downloaded on first use."
+TrOCR-compatible Hugging Face id or local path.
+A model is downloaded on first use."
   :type '(choice
           (const :tag "Default (microsoft/trocr-base-handwritten)" nil)
           (const :tag "Base handwritten, English (~1.3 GB)" "microsoft/trocr-base-handwritten")
@@ -231,7 +239,7 @@ TrOCR-compatible Hugging Face id or local path.  A model is downloaded on first 
   "Idle timer for debounced live buffer change notifications.")
 
 (defvar org-writenotes--live-svg-cache (make-hash-table :test 'equal)
-  "In-memory SVG XML cache keyed by absolute `.svgz' path for live `ink.delta' splicing.")
+  "SVG XML cache keyed by absolute `.svgz' path, for live `ink.delta' splicing.")
 
 (defun org-writenotes--json-truthy-p (val)
   "Return non-nil if JSON value VAL represents a truthy value."

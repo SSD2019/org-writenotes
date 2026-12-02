@@ -25,7 +25,7 @@ jobs:
         run: |
           for f in $(ls emacs/org-writenotes*.el | grep -v -- '-test\.el$'); do
             emacs -Q -batch -L emacs \
-              --eval '(setq byte-compile-warnings (quote (not docstrings)) byte-compile-error-on-warn t)' \
+              --eval '(setq byte-compile-error-on-warn t)' \
               -f batch-byte-compile "$f" || exit 1
           done
       - name: Checkdoc

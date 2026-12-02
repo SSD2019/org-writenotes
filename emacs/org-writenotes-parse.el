@@ -17,7 +17,7 @@
 (defvar org-agenda-entry-types)
 
 (defvar org-writenotes--resolve-image-dir-no-create nil
-  "When non-nil, `org-writenotes--resolve-image-dir' will not create missing directories.")
+  "Non-nil means `org-writenotes--resolve-image-dir' won't create directories.")
 
 (defun org-writenotes--resolve-image-dir (org-file &optional no-create)
   "Return the absolute directory path for storing `.svgz' files for ORG-FILE.
@@ -74,7 +74,8 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
         (format "file:%s::line:%d" file (or line-num (line-number-at-pos (point))))))))
 
 (defun org-writenotes--locate-id-globally (id)
-  "Find the Org entry with :ID: ID in any known file.  Return `(buffer . marker)' or nil."
+  "Find the Org entry with :ID: ID in any known file.
+Return `(buffer . marker)' or nil."
   (when (fboundp 'org-id-find)
     (when-let* ((hit (ignore-errors (org-id-find id)))
                 (file (car hit))
@@ -144,7 +145,7 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
             count))))))
 
 (defun org-writenotes--extract-direct-subheadings (beg sub-end parent-level)
-  "Collect direct child subheadings (level = PARENT-LEVEL + 1) between BEG and SUB-END."
+  "Collect child headings of level PARENT-LEVEL + 1 between BEG and SUB-END."
   (save-excursion
     (goto-char (max (point-min) (min (point-max) (or beg (point)))))
     (forward-line 1)
@@ -200,7 +201,8 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when already known."
 
 (defun org-writenotes--parse-subtree-at-point (&optional read-only)
   "Serialize the Org subtree at point into a hybrid block-interleaved plist.
-When READ-ONLY is nil, ensures a stable `:ID:' is assigned if `org-writenotes-auto-assign-id' is non-nil."
+When READ-ONLY is nil, ensures a stable `:ID:' is assigned if
+`org-writenotes-auto-assign-id' is non-nil."
   (save-restriction
     (widen)
     (save-excursion
@@ -296,7 +298,8 @@ When READ-ONLY is nil, ensures a stable `:ID:' is assigned if `org-writenotes-au
           snapshot)))))
 
 (defun org-writenotes--goto-body-start (beg end)
-  "Move point to the first body line after heading at BEG and any planning/drawers before END."
+  "Move to the first body line of the heading at BEG.
+Skips planning lines and drawers, stopping before END."
   (goto-char (max (point-min) (min (point-max) (or beg (point)))))
   (let ((lim (max (point) (min (point-max) (or end (point-max))))))
     (if (fboundp 'org-end-of-meta-data)
@@ -318,7 +321,8 @@ When READ-ONLY is nil, ensures a stable `:ID:' is assigned if `org-writenotes-au
   (point))
 
 (defun org-writenotes--body-end-pos (beg sub-end)
-  "Return the buffer position where the node at BEG's direct body ends (before any child heading or at SUB-END)."
+  "Return where the direct body of the node at BEG ends.
+That is before its first child heading, or at SUB-END."
   (save-excursion
     (goto-char (max (point-min) (min (point-max) (or beg (point)))))
     (forward-line 1)
@@ -329,7 +333,8 @@ When READ-ONLY is nil, ensures a stable `:ID:' is assigned if `org-writenotes-au
         lim))))
 
 (defun org-writenotes--parse-table-row-cells (line-str)
-  "Parse an Org table row LINE-STR into a vector of trimmed cell strings, or nil if separator row."
+  "Parse Org table row LINE-STR into a vector of trimmed cell strings.
+Return nil for a separator row."
   (when (and (string-match "^\\s-*|\\(.*\\)|\\s-*$" line-str)
              (not (string-match-p "^\\s-*|[-+]+|\\s-*$" line-str)))
     (let ((inner (match-string 1 line-str)))
@@ -610,7 +615,7 @@ ORG-FILE is the file used to resolve sketch links."
         (nreverse blocks))))))
 
 (defun org-writenotes--record-pushed-node (snapshot)
-  "Record SNAPSHOT in `org-writenotes--pushed-history' (most recent first, deduplicated)."
+  "Record SNAPSHOT in `org-writenotes--pushed-history', newest first, once."
   (let* ((node-id (plist-get snapshot :nodeId))
          (file-path (plist-get snapshot :filePath))
          (hdr (plist-get snapshot :header))
@@ -714,7 +719,8 @@ Optional LINE-NUM avoids recomputing `line-number-at-pos' when known."
   :group 'org-writenotes)
 
 (defun org-writenotes--agenda-date (date-str)
-  "Parse DATE-STR (YYYY-MM-DD) into a calendar date (MONTH DAY YEAR), default today."
+  "Parse DATE-STR (YYYY-MM-DD) into a calendar date (MONTH DAY YEAR).
+Defaults to today."
   (if (and (stringp date-str)
            (string-match "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)\\'" date-str))
       (list (string-to-number (match-string 2 date-str))
@@ -779,8 +785,9 @@ Optional QUERY filters the results by title."
     (vconcat (nreverse results))))
 
 (defun org-writenotes--collect-search-nodes (query)
-  "Search headings, tags, body text, and `:WRITENOTES_OCR:' drawers across Org buffers for QUERY.
-Scans for QUERY directly with `search-forward' (fast) instead of extracting every
+  "Search Org buffers for QUERY in headings, tags, body text and OCR drawers.
+Scans for QUERY directly with `search-forward' (fast) instead of
+extracting every
 heading's body, and stops at `org-writenotes-search-max-results' nodes."
   (let ((results nil)
         (count 0)

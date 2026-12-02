@@ -162,7 +162,8 @@ If FORCE is non-nil, create a snapshot regardless of interval."
             #'string>))))
 
 (defun org-writenotes--conflict-copy-path (abs params)
-  "Return the conflict copy of ABS named by `conflictFile' in PARAMS (default newest)."
+  "Return the conflict copy of ABS named by `conflictFile' in PARAMS.
+Defaults to the newest copy."
   (let* ((copies (org-writenotes--conflict-copies abs))
          (wanted (alist-get 'conflictFile params))
          (hit (if wanted

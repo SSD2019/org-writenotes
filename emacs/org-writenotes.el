@@ -46,7 +46,7 @@
 
 (defun org-writenotes--apply-theme-change (&optional force)
   "Apply the current Emacs theme to visible inline sketches and notify tablets.
-When FORCE is nil, skips redundant refreshes if the theme payload has not changed."
+When FORCE is nil, skip the refresh if the theme payload has not changed."
   (setq org-writenotes--theme-change-timer nil)
   (let* ((payload (org-writenotes--current-theme-payload))
          (current-dark (eq (plist-get payload :isDark) t)))
@@ -186,7 +186,7 @@ When FORCE is nil, skips redundant refreshes if the theme payload has not change
 
 ;;;###autoload
 (defun org-writenotes-pair-qr ()
-  "Display a LAN / Tailscale pairing QR code and JSON payload for wireless tablet connection."
+  "Show a LAN / Tailscale pairing QR code and JSON payload for a wireless tablet."
   (interactive)
   (unless (and org-writenotes--server-proc
                (process-live-p org-writenotes--server-proc)
@@ -268,7 +268,7 @@ given a stable :ID: before the move and the new id is pushed after."
 
 ;;;###autoload
 (defun org-writenotes-insert-sketch ()
-  "Insert a new `.svgz' handwritten sketch block at point and open it on the tablet."
+  "Insert a new `.svgz' sketch block at point and open it on the tablet."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in an org-mode buffer"))
@@ -293,7 +293,7 @@ given a stable :ID: before the move and the new id is pushed after."
 
 ;;;###autoload
 (defun org-writenotes-delete-sketch-at-point ()
-  "Delete the `.svgz' handwritten sketch under point, its link in the buffer, and file on disk."
+  "Delete the `.svgz' sketch under point: its link in the buffer and file on disk."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in an org-mode buffer"))
@@ -334,7 +334,7 @@ given a stable :ID: before the move and the new id is pushed after."
 
 ;;;###autoload
 (defun org-writenotes-open-sketch-at-point ()
-  "Push the current Org subtree and open the `.svgz' sketch on the current line zoomed on the tablet."
+  "Push the Org subtree and open this line's `.svgz' sketch zoomed on the tablet."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in an org-mode buffer"))
@@ -357,7 +357,7 @@ given a stable :ID: before the move and the new id is pushed after."
           (message "[Org-WriteNotes] Opened '%s' in full-screen editor on tablet." filename))))))
 
 (defun org-writenotes--open-at-point-h ()
-  "Hook for `org-open-at-point-functions' to open `.svgz' links directly on the connected tablet."
+  "Open `.svgz' links on the connected tablet; for `org-open-at-point-functions'."
   (when (and (derived-mode-p 'org-mode)
              org-writenotes--clients)
     (let ((line-str (buffer-substring-no-properties (line-beginning-position) (line-end-position))))
@@ -439,7 +439,7 @@ connected tablet for stylus annotation."
 
 ;;;###autoload
 (defun org-writenotes-gallery ()
-  "Open an interactive gallery buffer of all `.svgz' sketches with parent heading links."
+  "Open a gallery buffer of all `.svgz' sketches with links to their headings."
   (interactive)
   (let* ((gallery-res (org-writenotes--handle-list-gallery nil))
          (sketches (append (plist-get gallery-res :sketches) nil))
@@ -477,7 +477,7 @@ connected tablet for stylus annotation."
 
 ;;;###autoload
 (defun org-writenotes-clean-orphans ()
-  "Scan `.org' files in the current directory for referenced `.svgz' sketches and offer to clean up orphans."
+  "Offer to clean up `.svgz' sketches no `.org' file in this directory links to."
   (interactive)
   (let* ((org-file (or (buffer-file-name) (expand-file-name "dummy.org" default-directory)))
          (base-dir (file-name-directory (expand-file-name org-file)))
@@ -540,7 +540,7 @@ connected tablet for stylus annotation."
      (message "[Org-WriteNotes] follow-mode warning: %s" (error-message-string err)))))
 
 (defun org-writenotes--watched-node-ids ()
-  "Return a deduplicated list of node IDs currently watched by Emacs or any live client."
+  "Return the distinct node IDs watched by Emacs or by any live client."
   (let ((ids nil))
     (when org-writenotes--active-node-id
       (push org-writenotes--active-node-id ids))
@@ -552,7 +552,7 @@ connected tablet for stylus annotation."
     (nreverse ids)))
 
 (defun org-writenotes--change-debounce-tick ()
-  "Check if any watched Org node's `:etag' changed and broadcast `emacs.nodeModified'."
+  "Broadcast `emacs.nodeModified' for watched Org nodes whose `:etag' changed."
   (setq org-writenotes--change-debounce-timer nil)
   (let ((changed-bufs org-writenotes--changed-buffers))
     (setq org-writenotes--changed-buffers nil)
@@ -581,7 +581,8 @@ connected tablet for stylus annotation."
             (org-writenotes--release-loc loc)))))))
 
 (defun org-writenotes--on-buffer-changed (_beg _end _len)
-  "Debounced `after-change-functions' hook to broadcast live edits in watched Org nodes."
+  "Schedule a broadcast of live edits in watched Org nodes (debounced).
+For `after-change-functions'."
   (when (and (null org-writenotes--in-rpc-client)
              org-writenotes--clients
              (derived-mode-p 'org-mode)

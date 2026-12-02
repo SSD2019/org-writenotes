@@ -13,7 +13,7 @@
 
 (defun org-writenotes--remove-associated-ocr-at-point (&optional bare-filename)
   "Remove any `:WRITENOTES_OCR:' drawer or following OCR heading near point.
-If BARE-FILENAME is given, also clean up child headings matching OCR for that file."
+If BARE-FILENAME is given, also remove child OCR headings for that file."
   ;; 1. Remove any :WRITENOTES_OCR: drawer immediately following point
   (save-excursion
     (skip-chars-forward " \t\n")

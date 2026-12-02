@@ -13,6 +13,18 @@
 (require 'org-writenotes-ws)
 (require 'org-writenotes-handlers)
 
+(defcustom org-writenotes-adb-watchdog-interval 10
+  "Seconds between checks that keep `adb reverse' up while no client is connected.
+Set to nil to disable periodic ADB tunnel maintenance."
+  :type '(choice integer (const nil))
+  :group 'org-writenotes)
+
+(defvar org-writenotes--adb-watchdog-timer nil
+  "Timer that keeps `adb reverse' active while waiting for a tablet to connect.")
+
+(defvar org-writenotes--adb-proc nil
+  "In-flight async process for `adb reverse'.")
+
 (defun org-writenotes--handle-message (proc text)
   "Dispatch the complete JSON-RPC message TEXT received on PROC."
   (let ((org-writenotes--rpc-json-cache (cons nil nil)))
@@ -104,7 +116,8 @@ hello reply reaches the client before the first `emacs.focusNode'."
   "Alist mapping each JSON-RPC method name to its handler.
 A handler is called with the request's params alist, while
 `org-writenotes--in-rpc-client' is bound to the calling client, and
-returns the result plist.  Add methods with `org-writenotes-register-rpc-method'.")
+returns the result plist.  Add methods with
+`org-writenotes-register-rpc-method'.")
 
 (defun org-writenotes--handle-ink-laser (_params)
   "Acknowledge a laser-pointer stroke; nothing is stored."
@@ -177,7 +190,8 @@ current frame is complete, so large frames are joined once, not per chunk."
        proc (apply #'concat (nreverse (cons chunk pending)))))))
 
 (defun org-writenotes--client-process-buffer (proc buf)
-  "Handshake and decode frames from BUF received on PROC; keep the remainder queued."
+  "Handshake and decode frames from BUF received on PROC.
+Any incomplete remainder stays queued."
   (progn
     (when (not (process-get proc :ws-upgraded))
       ;; Perform HTTP Upgrade -> WebSocket Handshake
@@ -326,7 +340,7 @@ When VERBOSE is non-nil, report the outcome."
         (error nil)))))
 
 (defun org-writenotes--adb-watchdog-tick ()
-  "Periodically ensure server is running and `adb reverse' is active when no client is connected."
+  "Keep `adb reverse' active while the server runs and no client is connected."
   (setq org-writenotes--clients
         (cl-remove-if-not #'process-live-p org-writenotes--clients))
   (when (and org-writenotes--server-proc
@@ -345,7 +359,7 @@ When VERBOSE is non-nil, report the outcome."
                           #'org-writenotes--adb-watchdog-tick))))
 
 (defun org-writenotes--detect-lan-ip ()
-  "Return the first non-loopback IPv4 LAN address from `network-interface-list', or nil."
+  "Return the first non-loopback IPv4 address of `network-interface-list', or nil."
   (when (fboundp 'network-interface-list)
     (cl-loop for (_name . addr) in (ignore-errors (network-interface-list))
              when (and (vectorp addr)

@@ -48,8 +48,9 @@
 
 (defun org-writenotes--ws-try-decode-frame (buffer-bytes)
   "Try to parse a single RFC 6455 frame from unibyte BUFFER-BYTES.
-Returns `(opcode payload remaining-bytes fin masked)', `too-large' if the declared
-payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
+Returns `(opcode payload remaining-bytes fin masked)', `too-large' if the
+declared payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if
+the frame is incomplete."
   (setq buffer-bytes (org-writenotes--unibyte buffer-bytes))
   (let ((total (length buffer-bytes)))
     (when (>= total 2)
@@ -156,7 +157,7 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
                               (puthash bare et ht)))))))))))
 
 (defun org-writenotes--broadcast-notification (method params-plist)
-  "Broadcast a JSON-RPC 2.0 notification METHOD with PARAMS-PLIST to all connected tablets."
+  "Send JSON-RPC notification METHOD with PARAMS-PLIST to all connected tablets."
   (setq org-writenotes--clients
         (cl-remove-if-not #'process-live-p org-writenotes--clients))
   (when (equal method "emacs.focusNode")
@@ -195,7 +196,8 @@ payload exceeds `org-writenotes--ws-max-frame-bytes', or nil if incomplete."
            collect client))
 
 (defun org-writenotes--broadcast-to-node-peers (method params-plist node-id &optional exclude-proc)
-  "Broadcast METHOD with PARAMS-PLIST to live clients viewing NODE-ID, except EXCLUDE-PROC."
+  "Send METHOD with PARAMS-PLIST to live clients viewing NODE-ID.
+EXCLUDE-PROC, if non-nil, is skipped."
   (when node-id
     (let ((peers (org-writenotes--peers-for-node node-id exclude-proc)))
       (when peers
@@ -241,7 +243,8 @@ Origin (any web page) must match `org-writenotes-allowed-origins'."
       t)))
 
 (defun org-writenotes--ws-frame-needed (buf)
-  "Return the total byte count of the frame starting BUF, or nil if its header is incomplete."
+  "Return the byte length of the frame starting BUF.
+Return nil if its header is incomplete."
   (when (>= (length buf) 2)
     (let* ((b1 (logand (aref buf 1) #xff))
            (len-indicator (logand b1 #x7f))

@@ -62,7 +62,9 @@
       (eq (frame-parameter frame 'background-mode) 'dark))))
 
 (defun org-writenotes--replace-pagerect-fill (svg-xml new-fill)
-  "Replace the `fill' attribute on `.pagebg', `.pagerect', `.write-background', and `#write-doc-background' `<rect>' tags in SVG-XML with NEW-FILL."
+  "Set the `fill' of the page background `<rect>' tags in SVG-XML to NEW-FILL.
+These are `.pagebg', `.pagerect', `.write-background' and
+`#write-doc-background'."
   (save-match-data
     (replace-regexp-in-string
      "<rect\\b[^>]*\\(?:\\bclass=\"[^\"]*\\(?:pagebg\\|pagerect\\|write-background\\)[^\"]*\"\\|\\bid=\"write-doc-background\"\\)[^>]*>"
@@ -99,7 +101,8 @@
       :accentColor ,accent)))
 
 (defun org-writenotes--adapt-svg-xml-for-theme (svg-xml)
-  "Adapt SVG-XML string to match Emacs's active light/dark theme according to `org-writenotes-inline-theme'."
+  "Adapt SVG-XML to the active light or dark Emacs theme.
+How is set by `org-writenotes-inline-theme'."
   (save-match-data
     (let ((clean-xml (if (and (stringp svg-xml) (not (multibyte-string-p svg-xml)))
                          (decode-coding-string svg-xml 'utf-8)
@@ -224,21 +227,6 @@ Returns `(WIDTH HEIGHT XRULING YRULING PAPERCOLOR RULECOLOR RULINGSTYLE)'."
         (when (string-match "rulingstyle=\"\\([a-zA-Z0-9_]+\\)\"" svg-xml)
           (setq style (match-string 1 svg-xml))))
       (list w h xr yr paper rule style))))
-
-(defcustom org-writenotes-adb-watchdog-interval 10
-  "Interval in seconds to asynchronously maintain `adb reverse' when no client is connected.
-Set to nil to disable periodic ADB tunnel maintenance."
-  :type '(choice integer (const nil))
-  :group 'org-writenotes)
-
-(defvar org-writenotes--pushed-history nil
-  "Recent history of pushed Org node summary plists (most recent first).")
-
-(defvar org-writenotes--adb-watchdog-timer nil
-  "Background timer that keeps `adb reverse' active while waiting for tablet connection.")
-
-(defvar org-writenotes--adb-proc nil
-  "In-flight async process for `adb reverse'.")
 
 (provide 'org-writenotes-theme)
 ;;; org-writenotes-theme.el ends here
