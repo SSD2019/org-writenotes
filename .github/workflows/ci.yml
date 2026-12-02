@@ -21,8 +21,15 @@ jobs:
             -l emacs/org-writenotes-test.el \
             -l emacs/org-writenotes-extras-test.el \
             -f ert-run-tests-batch-and-exit
+      - name: Byte-compile (warnings are errors)
+        run: |
+          for f in $(ls emacs/org-writenotes*.el | grep -v -- '-test\.el$'); do
+            emacs -Q -batch -L emacs \
+              --eval '(setq byte-compile-error-on-warn t)' \
+              -f batch-byte-compile "$f" || exit 1
+          done
       - name: Checkdoc
         run: |
           emacs -Q -batch -L emacs --eval '(require (quote checkdoc))' \
-            --eval '(setq checkdoc-diagnostic-buffer "*chk*")' \
-            --eval '(progn (dolist (f (list "emacs/org-writenotes.el" "emacs/org-writenotes-extras.el")) (checkdoc-file f)) (when (get-buffer "*Warnings*") (kill-emacs 1)))'
+            --eval '(setq checkdoc-diagnostic-buffer "*chk*" checkdoc-verb-check-experimental-flag t)' \
+            --eval '(progn (dolist (f (seq-remove (lambda (f) (string-suffix-p "-test.el" f)) (file-expand-wildcards "emacs/org-writenotes*.el"))) (checkdoc-file f)) (when (get-buffer "*Warnings*") (kill-emacs 1)))'

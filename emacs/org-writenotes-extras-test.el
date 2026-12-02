@@ -229,7 +229,12 @@
       (should (plist-get (car sent) :error))
       (setq sent nil)
       (org-writenotes--dispatch-rpc 'fake "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"presence.list\"}")
-      (should (plist-get (car sent) :error)))))
+      (should (equal (plist-get (plist-get (car sent) :error) :code) -32001)))))
+
+(ert-deftest org-writenotes-extras-methods-in-rpc-table ()
+  "Every extras method is dispatched through the core method table."
+  (dolist (entry org-writenotes--extra-rpc-methods)
+    (should (eq (cdr (assoc (car entry) org-writenotes-rpc-methods)) (cdr entry)))))
 
 (ert-deftest org-writenotes-extras-ws-frame-needed ()
   (let ((frame (org-writenotes--ws-encode-frame (make-string 300 ?a))))
@@ -246,6 +251,8 @@
     (let* ((org-file (expand-file-name "linux-test.org" d))
            (svgz-file (expand-file-name "writenotes/sketch1.svgz" d))
            (spawned-args nil)
+           ;; Any executable passes the launcher check; `start-process' is stubbed.
+           (org-writenotes-linux-command (expand-file-name invocation-name invocation-directory))
            (dummy-proc (make-pipe-process :name "wn-linux-test" :noquery t)))
       (unwind-protect
           (progn
@@ -296,7 +303,8 @@
                    (lambda (s) (cl-incf encode-calls) (concat "FRAME:" s))))
           (org-writenotes--broadcast-notification "emacs.themeChanged" '(:isDark t))
           (should (= encode-calls 1))
-          (should (consp org-writenotes--ws-frame-cache)))
+          ;; The cache is scoped to the broadcast and never outlives it.
+          (should (null org-writenotes--ws-frame-cache)))
       (delete-process c1)
       (delete-process c2)
       (delete-process c3))))

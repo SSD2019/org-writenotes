@@ -120,7 +120,15 @@ flowchart LR
 
 | Path | Description |
 | :--- | :--- |
-| [`emacs/org-writenotes.el`](emacs/org-writenotes.el) | Core Emacs package: RFC 6455 WebSocket server, JSON-RPC 2.0 dispatcher, Org AST parser/mutator, adaptive `.svgz` inline image renderer, and `org-writenotes-follow-mode`. |
+| [`emacs/org-writenotes.el`](emacs/org-writenotes.el) | Package entry point: interactive commands (start/stop server, pairing, sketches, gallery), theme hooks, and `org-writenotes-follow-mode`. Loads the modules below. |
+| [`emacs/org-writenotes-core.el`](emacs/org-writenotes-core.el) | Customization options, shared state, the `org-writenotes--with-node` macro, and JSON-RPC error helpers. |
+| [`emacs/org-writenotes-theme.el`](emacs/org-writenotes-theme.el) | Dark/light theme detection and SVG recolouring. |
+| [`emacs/org-writenotes-svgz.el`](emacs/org-writenotes-svgz.el) | `.svgz` reading/writing and adaptive inline image rendering. |
+| [`emacs/org-writenotes-parse.el`](emacs/org-writenotes-parse.el) | Node ids, node lookup, and the Org subtree → block serializer; agenda and search listings. |
+| [`emacs/org-writenotes-ws.el`](emacs/org-writenotes-ws.el) | RFC 6455 frame codec, handshake origin check, and broadcasts to connected tablets. |
+| [`emacs/org-writenotes-ocr.el`](emacs/org-writenotes-ocr.el) | Idle-time handwriting recognition queue and OCR drawers. |
+| [`emacs/org-writenotes-handlers.el`](emacs/org-writenotes-handlers.el) | JSON-RPC handlers that edit Org nodes and ink blocks. |
+| [`emacs/org-writenotes-server.el`](emacs/org-writenotes-server.el) | TCP/WebSocket server, JSON-RPC method table (`org-writenotes-rpc-methods`) and dispatch, ADB tunnel watchdog. |
 | [`emacs/org-writenotes-extras.el`](emacs/org-writenotes-extras.el) | Extended capabilities: atomic writes, `.history/` version snapshots, `etag` conflict copies, Tailscale pairing, `org-roam` sketch backlinks, link repair, `ox-html` inline SVG export, and `C-c w` transient menu. |
 | [`docs/protocol-spec.md`](docs/protocol-spec.md) | JSON-RPC 2.0 over WebSocket wire protocol specification (`session.hello`, `node.*`, `ink.*`, `emacs.*`, `presence.*`). |
 | [`android/app/src/main/cpp/write_bridge_jni.cpp`](android/app/src/main/cpp/write_bridge_jni.cpp) | C++ JNI & portable C ABI (`wn_session_*`) bridge (`NativeCanvasSession`) wrapping Stylus Labs Write's `Document`, `Page`, `StrokeBuilder`, shape recognizer, paper templates, tiled renderer, and `.svgz` serializer across Android, Linux Desktop, and iPadOS. |
