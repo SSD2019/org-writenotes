@@ -10,6 +10,9 @@
 (require 'org-writenotes-core)
 (require 'org-writenotes-theme)
 
+;; Absent from Emacs built without zlib; calls are guarded by `zlib-available-p'.
+(declare-function zlib-decompress-region "decompress.c" (start end &optional allow-partial))
+
 (defun org-writenotes--gzip-bytes-p (bytes)
   "Return non-nil if unibyte string BYTES starts with the gzip magic (0x1f 0x8b)."
   (and (stringp bytes)
