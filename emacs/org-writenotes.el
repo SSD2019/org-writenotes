@@ -130,6 +130,25 @@ When FORCE is nil, skip the refresh if the theme payload has not changed."
   (when (null org-writenotes--clients)
     (org-writenotes--ensure-adb-reverse-async nil)))
 
+(defun org-writenotes--generate-token ()
+  "Generate a 256-bit (64 lowercase hex character) random session token.
+Read 32 random bytes from `/dev/urandom' when available, falling back to
+a SHA-256 hash on non-POSIX systems."
+  (or (when (file-readable-p "/dev/urandom")
+        (ignore-errors
+          (let ((file-name-handler-alist nil)
+                (coding-system-for-read 'no-conversion))
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally "/dev/urandom" nil nil 32)
+              (let ((bytes (buffer-string)))
+                (when (= (length bytes) 32)
+                  (mapconcat (lambda (b) (format "%02x" b)) bytes "")))))))
+      (secure-hash 'sha256
+                   (format "%s-%s-%s-%s"
+                           (random t) (float-time)
+                           (current-time-string) (emacs-pid)))))
+
 ;;;###autoload
 (defun org-writenotes-start-server ()
   "Start the Org-WriteNotes WebSocket JSON-RPC server."
@@ -138,9 +157,9 @@ When FORCE is nil, skip the refresh if the theme payload has not changed."
   (when (and org-writenotes--server-proc
              (process-live-p org-writenotes--server-proc))
     (delete-process org-writenotes--server-proc))
-  (unless org-writenotes--session-token
-    (setq org-writenotes--session-token
-          (substring (secure-hash 'sha256 (format "%s-%s-%s" (random t) (current-time-string) (emacs-pid))) 0 32)))
+  (unless (and (stringp org-writenotes--session-token)
+               (not (string-empty-p org-writenotes--session-token)))
+    (setq org-writenotes--session-token (org-writenotes--generate-token)))
   (setq org-writenotes--server-proc
         (make-network-process
          :name "org-writenotes-server"
@@ -188,11 +207,13 @@ When FORCE is nil, skip the refresh if the theme payload has not changed."
 (defun org-writenotes-pair-qr ()
   "Show a LAN / Tailscale pairing QR code and JSON payload for a wireless tablet."
   (interactive)
+  (unless (and (stringp org-writenotes--session-token)
+               (not (string-empty-p org-writenotes--session-token)))
+    (setq org-writenotes--session-token (org-writenotes--generate-token)))
+  (setq org-writenotes-host "0.0.0.0")
   (unless (and org-writenotes--server-proc
                (process-live-p org-writenotes--server-proc)
                (equal org-writenotes--bound-host "0.0.0.0"))
-    ;; Bind persistently so the hello handler enforces the session token.
-    (setq org-writenotes-host "0.0.0.0")
     (org-writenotes-start-server))
   (let* ((ip (or (org-writenotes--detect-lan-ip) "127.0.0.1"))
          (ws-url (format "ws://%s:%d" ip org-writenotes-port))
@@ -441,7 +462,7 @@ connected tablet for stylus annotation."
 (defun org-writenotes-gallery ()
   "Open a gallery buffer of all `.svgz' sketches with links to their headings."
   (interactive)
-  (let* ((gallery-res (org-writenotes--handle-list-gallery nil))
+  (let* ((gallery-res (org-writenotes--handle-list-gallery '((omitBytes . t))))
          (sketches (append (plist-get gallery-res :sketches) nil))
          (buf (get-buffer-create "*Org-WriteNotes Gallery*")))
     (with-current-buffer buf

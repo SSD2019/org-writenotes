@@ -243,6 +243,11 @@ Supports:
           ;; code the user has not approved in Emacs.
           (condition-case err
               (org-babel-execute-src-block)
+            (quit
+             (let ((inhibit-quit t))
+               (setq quit-flag nil)
+               (org-writenotes--rpc-error org-writenotes-rpc-cancelled
+                                          "Cancelled in Emacs")))
             (error
              (save-excursion
                (when (re-search-forward "^\\s-*#\\+END_SRC\\b" body-end t)
@@ -399,11 +404,30 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
                     snapshot))))))
       (org-writenotes--release-loc loc))))
 
-(defun org-writenotes--handle-list-gallery (_params)
-  "List `.svgz' sketches with metadata from Org buffers and the image directory."
-  (let* ((ref-map (make-hash-table :test 'equal))
+(defun org-writenotes--extract-ocr-drawer-after-link (link-end)
+  "Extract trimmed `:WRITENOTES_OCR:' text immediately following LINK-END."
+  (save-excursion
+    (goto-char link-end)
+    (skip-chars-forward " \t")
+    (when (eolp)
+      (forward-line 1)
+      (while (and (not (eobp)) (looking-at-p "^[ \t]*$"))
+        (forward-line 1))
+      (when (looking-at "^[ \t]*:WRITENOTES_OCR:[ \t]*\n")
+        (let ((content-beg (match-end 0)))
+          (when (re-search-forward "^[ \t]*:END:[ \t]*$" nil t)
+            (string-trim
+             (buffer-substring-no-properties
+              content-beg (match-beginning 0)))))))))
+
+(defun org-writenotes--handle-list-gallery (params)
+  "List `.svgz' sketches with metadata from Org buffers and the image directory.
+When `omitBytes' in PARAMS is truthy, `:svgzBase64' is returned as an empty
+string so gallery enumeration stays lightweight."
+  (let* ((omit-bytes (org-writenotes--json-truthy-p (alist-get 'omitBytes params)))
+         (ref-map (make-hash-table :test 'equal))
          (items nil))
-    ;; Scan open Org buffers for sketch links -> parent node metadata (read-only)
+    ;; Scan open Org buffers for sketch links -> parent node + OCR metadata (read-only)
     (dolist (buf (buffer-list))
       (with-current-buffer buf
         (when (and (derived-mode-p 'org-mode) (buffer-file-name))
@@ -415,14 +439,19 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
                 (while (re-search-forward
                         "\\[\\[\\(?:file:\\|attachment:\\)?\\([^]\n]+\\.svgz?\\)\\(?:\\]\\[[^]\n]*\\)?\\]\\]"
                         nil t)
-                  (let* ((rel (match-string-no-properties 1))
-                         (fname (file-name-nondirectory rel)))
+                  (let* ((link-end (match-end 0))
+                         (rel (match-string-no-properties 1))
+                         (fname (file-name-nondirectory rel))
+                         (ocr (org-writenotes--extract-ocr-drawer-after-link link-end)))
                     (save-excursion
                       (when (ignore-errors (org-back-to-heading t))
                         (let ((nid (org-writenotes--node-id-at-point nil))
                               (title (or (nth 4 (org-heading-components)) "Untitled")))
                           (puthash fname
-                                   (list :nodeId nid :nodeTitle title :orgFile bfile)
+                                   (list :nodeId nid
+                                         :nodeTitle title
+                                         :orgFile bfile
+                                         :ocrText (or ocr ""))
                                    ref-map))))))))))))
     ;; Collect all .svgz files from image directory (without creating missing dir)
     (let* ((img-dir (org-writenotes--resolve-image-dir nil t))
@@ -444,13 +473,15 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
                (meta (if cached
                          (nth 1 cached)
                        (org-writenotes--extract-svg-meta (cdr pair))))
-               (b64 (if cached
-                        (nth 2 cached)
-                      (when (car pair) (base64-encode-string (car pair) t))))
+               (b64 (cond
+                     (omit-bytes "")
+                     (cached (nth 2 cached))
+                     ((car pair) (base64-encode-string (car pair) t))
+                     (t nil)))
                (etag (if cached
                          (nth 3 cached)
                        (when (car pair) (secure-hash 'sha1 (car pair)))))
-               (_ (when (and (not cached) b64)
+               (_ (when (and (not omit-bytes) (not cached) b64)
                     (org-writenotes--svgz-cache-put abs-path meta b64 etag)))
                (mtime (format-time-string "%Y-%m-%d %H:%M" mtime-val)))
           (push `(:fileName ,fname
@@ -458,10 +489,12 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
                   :nodeId ,(or (plist-get ref :nodeId) :null)
                   :nodeTitle ,(or (plist-get ref :nodeTitle) "Unlinked Sketch")
                   :orgFile ,(or (plist-get ref :orgFile) :null)
+                  :ocrText ,(or (plist-get ref :ocrText) "")
+                  :etag ,(or etag :null)
                   :modifiedTime ,mtime
                   :width ,(nth 0 meta)
                   :height ,(nth 1 meta)
-                  :svgzBase64 ,(or b64 :null))
+                  :svgzBase64 ,(if omit-bytes "" (or b64 :null)))
                 items)))
       `(:sketches ,(vconcat (nreverse items))))))
 
@@ -604,6 +637,99 @@ Supports `mode' (\"paragraph\" or \"checklist\"), `text', and optional `fileName
         (save-buffer))
       (goto-char (cdr loc))
       (org-writenotes--parse-subtree-at-point))))
+
+(defun org-writenotes--insert-body-block (node-id after-line formatted &optional update-checkboxes)
+  "Insert FORMATTED block text into NODE-ID after AFTER-LINE (or at body end).
+When UPDATE-CHECKBOXES is non-nil, refresh Org checkbox statistics cookies.
+Return the updated `OrgNodeSnapshot' plist."
+  (let ((loc (org-writenotes--locate-node node-id)))
+    (unless loc
+      (error "Node not found: %s" node-id))
+    (let ((snapshot
+           (org-writenotes--with-node loc
+             (org-back-to-heading t)
+             (let* ((beg (point))
+                    (sub-end (save-excursion (org-end-of-subtree t t) (point-marker)))
+                    (body-end (copy-marker
+                               (org-writenotes--body-end-pos
+                                beg (marker-position sub-end)))))
+               (unwind-protect
+                   (let ((body-start (save-excursion
+                                       (org-writenotes--goto-body-start
+                                        beg (marker-position body-end))
+                                       (point))))
+                     (cond
+                      ((and (integerp after-line) (<= after-line 0))
+                       (goto-char body-start)
+                       (unless (bolp) (insert "\n"))
+                       (insert (format "%s\n\n" formatted)))
+                      ((and (integerp after-line) (> after-line 0))
+                       (goto-char (point-min))
+                       (forward-line (1- after-line))
+                       (let* ((line-end (min (marker-position body-end)
+                                             (line-end-position)))
+                              (ins-pos (max body-start line-end)))
+                         (goto-char ins-pos)
+                         (if (and (= ins-pos body-start) (bolp))
+                             (insert (format "%s\n\n" formatted))
+                           (insert (format "\n\n%s\n\n" formatted)))))
+                      (t
+                       (goto-char (marker-position body-end))
+                       (skip-chars-backward " \t\n" body-start)
+                       (if (<= (point) body-start)
+                           (progn
+                             (goto-char body-start)
+                             (unless (bolp) (insert "\n"))
+                             (insert (format "%s\n\n" formatted)))
+                         (insert (format "\n\n%s\n" formatted)))))
+                     (save-excursion
+                       (goto-char body-start)
+                       (while (re-search-forward "\n\\{3,\\}" (marker-position body-end) t)
+                         (replace-match "\n\n" nil nil)))
+                     (when update-checkboxes
+                       (goto-char beg)
+                       (ignore-errors (org-update-checkbox-count-maybe)))
+                     (goto-char (cdr loc))
+                     (org-writenotes--node-id-at-point t)
+                     (save-buffer))
+                 (set-marker sub-end nil)
+                 (set-marker body-end nil)))
+             (goto-char (cdr loc))
+             (org-writenotes--parse-subtree-at-point))))
+      (unless org-writenotes--in-rpc-client
+        (org-writenotes--broadcast-to-node-peers
+         "emacs.nodeModified" snapshot (plist-get snapshot :nodeId)))
+      snapshot)))
+
+(defun org-writenotes--handle-insert-paragraph (params)
+  "Insert a new paragraph block into the Org node named by PARAMS."
+  (let* ((node-id (alist-get 'nodeId params))
+         (after-line (alist-get 'afterLine params))
+         (raw-text (alist-get 'text params))
+         (text (if (and (stringp raw-text)
+                        (not (string-empty-p (string-trim raw-text))))
+                   (string-trim-right raw-text)
+                 "New paragraph")))
+    (org-writenotes--insert-body-block node-id after-line text nil)))
+
+(defun org-writenotes--handle-insert-checklist (params)
+  "Insert a new `- [ ]' checklist block into the Org node named by PARAMS."
+  (let* ((node-id (alist-get 'nodeId params))
+         (after-line (alist-get 'afterLine params))
+         (raw-text (or (alist-get 'text params) ""))
+         (lines (split-string raw-text "\n" t))
+         (formatted
+          (if (null lines)
+              "- [ ] New item"
+            (mapconcat
+             (lambda (ln)
+               (let ((clean (replace-regexp-in-string
+                             "^\\s-*[-+*]\\s-+\\(?:\\[[ Xx-]\\]\\s-*\\)?"
+                             "" (string-trim ln))))
+                 (format "- [ ] %s" (if (string-empty-p clean) "New item" clean))))
+             lines
+             "\n"))))
+    (org-writenotes--insert-body-block node-id after-line formatted t)))
 
 (defun org-writenotes--handle-set-property (params)
   "Set an Org `:PROPERTIES:' drawer key-value pair on the node in PARAMS."
@@ -758,6 +884,44 @@ PARAMS is the RPC parameter alist.  Supports positioning via:
           snapshot)
       (org-writenotes--release-loc loc))))
 
+(defun org-writenotes--canonical-dir (dir)
+  "Return canonical directory path with trailing slash for DIR, or nil."
+  (when (and (stringp dir) (not (string-empty-p dir)))
+    (let* ((exp (directory-file-name (expand-file-name dir)))
+           (resolved
+            (if (file-exists-p exp)
+                (file-truename exp)
+              (let ((parent (file-name-directory exp))
+                    (leaf (file-name-nondirectory exp)))
+                (expand-file-name
+                 leaf
+                 (if (and parent (file-exists-p parent))
+                     (file-truename parent)
+                   parent))))))
+      (file-name-as-directory resolved))))
+
+(defun org-writenotes--allowed-sketch-delete-path-p (path org-file img-dir)
+  "Return non-nil if PATH is a `.svgz' file confined to IMG-DIR or ORG-FILE's dir."
+  (when (and (stringp path)
+             (not (string-empty-p (file-name-nondirectory path)))
+             (string-match-p "\\.svgz\\'" (downcase (file-name-nondirectory path))))
+    (let* ((exp-path (expand-file-name path))
+           (lex-parent (org-writenotes--canonical-dir
+                        (file-name-directory exp-path)))
+           (true-parent (when (file-exists-p exp-path)
+                          (file-name-as-directory
+                           (file-name-directory (file-truename exp-path)))))
+           (allowed-img (org-writenotes--canonical-dir img-dir))
+           (allowed-org (when org-file
+                          (org-writenotes--canonical-dir
+                           (file-name-directory (expand-file-name org-file))))))
+      (and lex-parent
+           (or (and allowed-img (equal lex-parent allowed-img))
+               (and allowed-org (equal lex-parent allowed-org)))
+           (or (null true-parent)
+               (and allowed-img (equal true-parent allowed-img))
+               (and allowed-org (equal true-parent allowed-org)))))))
+
 (defun org-writenotes--handle-delete-ink-block (params)
   "Delete an `.svgz' handwritten ink block from the Org node specified by PARAMS.
 PARAMS contains:
@@ -768,6 +932,12 @@ PARAMS contains:
 - `deleteFile': Non-nil (default t) to delete the physical file on disk."
   (let* ((node-id (alist-get 'nodeId params))
          (filename (alist-get 'fileName params))
+         (bare-filename (org-writenotes--require-svgz-filename
+                         filename "node.deleteInkBlock"))
+         (_ (unless (equal filename bare-filename)
+              (org-writenotes--rpc-invalid-params
+               "fileName for node.deleteInkBlock must be a bare .svgz name: %s"
+               filename)))
          (link-text (alist-get 'linkText params))
          (delete-file-p (if (null (assq 'deleteFile params))
                             t
@@ -776,135 +946,192 @@ PARAMS contains:
     (unless loc
       (error "Node not found: %s" node-id))
     (unwind-protect
-        (progn
-          (unless (and filename (stringp filename) (not (string-empty-p filename)))
-            (error "Missing or invalid fileName for node.deleteInkBlock"))
-          (let ((snapshot
-                 (with-current-buffer (car loc)
-                   (save-restriction
-                     (widen)
+        (let ((snapshot
+               (with-current-buffer (car loc)
+                 (save-restriction
+                   (widen)
+                   (save-excursion
                      (save-excursion
-                       (save-excursion
-                         (goto-char (cdr loc))
-                         (org-back-to-heading t)
-                         (let* ((beg (point))
-                                (org-file (buffer-file-name))
-                                (img-dir (org-writenotes--resolve-image-dir org-file))
-                                (bare-filename (file-name-nondirectory filename))
-                                (sub-end (save-excursion (org-end-of-subtree t t) (point-marker)))
-                                (found nil)
-                                (deleted-disk-path nil))
-                           (unwind-protect
-                               (progn
-                                 ;; 1. Search for link in the subtree
-                                 ;; Priority 1: Exact linkText if provided
-                                 (goto-char beg)
-                                 (if (and link-text
-                                          (stringp link-text)
-                                          (not (string-empty-p link-text))
-                                          (search-forward link-text sub-end t))
-                                     (setq found t)
-                                   ;; Priority 2: Flexible search matching any Org link containing bare-filename
-                                   (goto-char beg)
-                                   (let* ((encoded-name (if (fboundp 'url-hexify-string)
-                                                            (url-hexify-string bare-filename)
-                                                          bare-filename))
-                                          (name-pat (if (string= encoded-name bare-filename)
-                                                        (regexp-quote bare-filename)
-                                                      (format "%s\\|%s"
-                                                              (regexp-quote bare-filename)
-                                                              (regexp-quote encoded-name))))
-                                          (link-regex (format "\\[\\[\\(?:[^]\n]*?\\)?%s\\(?:\\]\\[[^]\n]*\\)?\\]\\]"
-                                                              name-pat)))
-                                     (when (re-search-forward link-regex sub-end t)
-                                       (setq found t))))
-
-                                 (unless found
-                                   ;; If link was already deleted from buffer (e.g. earlier edit or offline queue retry),
-                                   ;; ensure disk file is removed if requested, but do not error out.
-                                   (let* ((cand-base (when org-file
-                                                       (expand-file-name bare-filename (file-name-directory (expand-file-name org-file)))))
-                                          (cand-img (when img-dir
-                                                      (expand-file-name bare-filename img-dir))))
-                                     (setq deleted-disk-path
-                                           (cond
-                                            ((and cand-base (file-exists-p cand-base)) cand-base)
-                                            ((and cand-img (file-exists-p cand-img)) cand-img)
-                                            (cand-img cand-img)
-                                            (t cand-base)))))
-
-                                 (when found
-                                   ;; 2. Match bounds and delete from Org buffer
-                                   (let* ((link-beg (match-beginning 0))
-                                          (link-end (match-end 0))
-                                          (matched-str (buffer-substring-no-properties link-beg link-end))
-                                          (line-beg (line-beginning-position))
-                                          (line-end (line-end-position))
-                                          (line-str (string-trim (buffer-substring-no-properties line-beg line-end)))
-                                          (raw-target
-                                           (save-match-data
-                                             (if (string-match "\\[\\[\\(?:file:\\|attachment:\\)?\\([^]\n]+?\\)\\(?:\\]\\[[^]\n]*\\)?\\]\\]" matched-str)
-                                                 (match-string 1 matched-str)
-                                               bare-filename)))
-                                          (clean-target (if (and raw-target (fboundp 'url-unhex-string))
-                                                            (url-unhex-string raw-target)
-                                                          (or raw-target bare-filename)))
-                                          (cand-base (when org-file
-                                                       (expand-file-name clean-target (file-name-directory (expand-file-name org-file)))))
-                                          (cand-img (when img-dir
-                                                      (expand-file-name (file-name-nondirectory clean-target) img-dir))))
-
-                                     ;; Resolve the physical file path on disk
-                                     (setq deleted-disk-path
-                                           (cond
-                                            ((and cand-base (file-exists-p cand-base)) cand-base)
-                                            ((and cand-img (file-exists-p cand-img)) cand-img)
-                                            (cand-img cand-img)
-                                            (t cand-base)))
-
-                                     ;; Delete line or inline region
-                                     (if (string= line-str (string-trim matched-str))
-                                         (delete-region line-beg (min (point-max) (1+ line-end)))
-                                       (delete-region link-beg link-end))
-
-                                     ;; Remove any immediately following :WRITENOTES_OCR: drawer or OCR heading
-                                     (org-writenotes--remove-associated-ocr-at-point bare-filename)
-
-                                     ;; Clean up excessive blank lines within this subtree
-                                     (save-excursion
-                                       (goto-char beg)
-                                       (let ((lim (save-excursion (org-end-of-subtree t t) (point-marker))))
-                                         (unwind-protect
-                                             (while (re-search-forward "\n\\{3,\\}" lim t)
-                                               (replace-match "\n\n" nil nil))
-                                           (set-marker lim nil))))))
-
-                                 ;; 3. Delete physical file on disk if requested
-                                 (when (and delete-file-p deleted-disk-path (file-exists-p deleted-disk-path))
-                                   (ignore-errors (delete-file deleted-disk-path)))
-
-                                 ;; 4. Save Org buffer and refresh image display
-                                 (save-buffer)
-                                 (when deleted-disk-path
-                                   (org-writenotes--refresh-inline-image deleted-disk-path)))
-                             (set-marker sub-end nil))))
                        (goto-char (cdr loc))
-                       (org-writenotes--parse-subtree-at-point))))))
-            (setq org-writenotes--active-node-id (plist-get snapshot :nodeId))
-            (unless org-writenotes--in-rpc-client
-              (org-writenotes--broadcast-notification "emacs.focusNode" snapshot))
-            snapshot))
+                       (org-back-to-heading t)
+                       (let* ((beg (point))
+                              (org-file (buffer-file-name))
+                              (img-dir (org-writenotes--resolve-image-dir org-file))
+                              (sub-end (save-excursion (org-end-of-subtree t t) (point-marker)))
+                              (found nil)
+                              (deleted-disk-path nil))
+                         ;; Validate explicit linkText if supplied so traversal links are rejected
+                         (when (and (stringp link-text) (not (string-empty-p link-text)))
+                           (save-match-data
+                             (if (string-match "\\`\\[\\[\\(?:file:\\|attachment:\\)?\\([^]\n]+?\\)\\(?:\\]\\[[^]\n]*\\)?\\]\\]\\'" link-text)
+                                 (let* ((lt-raw (match-string 1 link-text))
+                                        (lt-clean (if (fboundp 'url-unhex-string)
+                                                      (url-unhex-string lt-raw)
+                                                    lt-raw))
+                                        (lt-cand (if org-file
+                                                     (expand-file-name
+                                                      lt-clean
+                                                      (file-name-directory (expand-file-name org-file)))
+                                                   (expand-file-name lt-clean img-dir))))
+                                   (unless (org-writenotes--allowed-sketch-delete-path-p
+                                            lt-cand org-file img-dir)
+                                     (org-writenotes--rpc-invalid-params
+                                      "linkText resolves outside allowed sketch directories: %s"
+                                      link-text)))
+                               (org-writenotes--rpc-invalid-params
+                                "Invalid linkText for node.deleteInkBlock: %s"
+                                link-text))))
+                         (unwind-protect
+                             (progn
+                               ;; 1. Search for link in the subtree
+                               ;; Priority 1: Exact linkText if provided
+                               (goto-char beg)
+                               (if (and link-text
+                                        (stringp link-text)
+                                        (not (string-empty-p link-text))
+                                        (search-forward link-text sub-end t))
+                                   (setq found t)
+                                 ;; Priority 2: Flexible search matching any Org link containing bare-filename
+                                 (goto-char beg)
+                                 (let* ((encoded-name (if (fboundp 'url-hexify-string)
+                                                          (url-hexify-string bare-filename)
+                                                        bare-filename))
+                                        (name-pat (if (string= encoded-name bare-filename)
+                                                      (regexp-quote bare-filename)
+                                                    (format "%s\\|%s"
+                                                            (regexp-quote bare-filename)
+                                                            (regexp-quote encoded-name))))
+                                        (link-regex (format "\\[\\[\\(?:[^]\n]*?\\)?%s\\(?:\\]\\[[^]\n]*\\)?\\]\\]"
+                                                            name-pat)))
+                                   (when (re-search-forward link-regex sub-end t)
+                                     (setq found t))))
+
+                               (unless found
+                                 ;; If link was already deleted from buffer (e.g. earlier edit or offline queue retry),
+                                 ;; ensure disk file is removed if confined to img-dir or org-file dir.
+                                 (let* ((cand-base (when org-file
+                                                     (expand-file-name bare-filename (file-name-directory (expand-file-name org-file)))))
+                                        (cand-img (when img-dir
+                                                    (expand-file-name bare-filename img-dir)))
+                                        (chosen (cond
+                                                 ((and cand-base (file-exists-p cand-base)
+                                                       (org-writenotes--allowed-sketch-delete-path-p cand-base org-file img-dir))
+                                                  cand-base)
+                                                 ((and cand-img (file-exists-p cand-img)
+                                                       (org-writenotes--allowed-sketch-delete-path-p cand-img org-file img-dir))
+                                                  cand-img)
+                                                 ((and cand-img
+                                                       (org-writenotes--allowed-sketch-delete-path-p cand-img org-file img-dir))
+                                                  cand-img)
+                                                 ((and cand-base
+                                                       (org-writenotes--allowed-sketch-delete-path-p cand-base org-file img-dir))
+                                                  cand-base))))
+                                   (setq deleted-disk-path chosen)))
+
+                               (when found
+                                 ;; 2. Match bounds and delete from Org buffer
+                                 (let* ((link-beg (match-beginning 0))
+                                        (link-end (match-end 0))
+                                        (matched-str (buffer-substring-no-properties link-beg link-end))
+                                        (line-beg (line-beginning-position))
+                                        (line-end (line-end-position))
+                                        (line-str (string-trim (buffer-substring-no-properties line-beg line-end)))
+                                        (raw-target
+                                         (save-match-data
+                                           (if (string-match "\\[\\[\\(?:file:\\|attachment:\\)?\\([^]\n]+?\\)\\(?:\\]\\[[^]\n]*\\)?\\]\\]" matched-str)
+                                               (match-string 1 matched-str)
+                                             bare-filename)))
+                                        (clean-target (if (and raw-target (fboundp 'url-unhex-string))
+                                                          (url-unhex-string raw-target)
+                                                        (or raw-target bare-filename)))
+                                        (cand-base (when org-file
+                                                     (expand-file-name clean-target (file-name-directory (expand-file-name org-file)))))
+                                        (cand-base-ok (org-writenotes--allowed-sketch-delete-path-p
+                                                       cand-base org-file img-dir))
+                                        (cand-img (when img-dir
+                                                    (expand-file-name (file-name-nondirectory clean-target) img-dir)))
+                                        (cand-img-ok (org-writenotes--allowed-sketch-delete-path-p
+                                                      cand-img org-file img-dir)))
+                                   ;; Refuse path traversal targets resolved from matched buffer links
+                                   (when (and cand-base (not cand-base-ok)
+                                              (not (equal clean-target bare-filename)))
+                                     (org-writenotes--rpc-invalid-params
+                                      "Sketch link resolves outside allowed directories: %s"
+                                      clean-target))
+
+                                   ;; Resolve confined physical file path on disk
+                                   (setq deleted-disk-path
+                                         (cond
+                                          ((and cand-base-ok (file-exists-p cand-base)) cand-base)
+                                          ((and cand-img-ok (file-exists-p cand-img)) cand-img)
+                                          (cand-img-ok cand-img)
+                                          (cand-base-ok cand-base)))
+
+                                   ;; Delete line or inline region
+                                   (if (string= line-str (string-trim matched-str))
+                                       (delete-region line-beg (min (point-max) (1+ line-end)))
+                                     (delete-region link-beg link-end))
+
+                                   ;; Remove any immediately following :WRITENOTES_OCR: drawer or OCR heading
+                                   (org-writenotes--remove-associated-ocr-at-point bare-filename)
+
+                                   ;; Clean up excessive blank lines within this subtree
+                                   (save-excursion
+                                     (goto-char beg)
+                                     (let ((lim (save-excursion (org-end-of-subtree t t) (point-marker))))
+                                       (unwind-protect
+                                           (while (re-search-forward "\n\\{3,\\}" lim t)
+                                             (replace-match "\n\n" nil nil))
+                                         (set-marker lim nil))))))
+
+                               ;; 3. Delete physical file on disk only if strictly confined and .svgz
+                               (when (and delete-file-p
+                                          deleted-disk-path
+                                          (org-writenotes--allowed-sketch-delete-path-p
+                                           deleted-disk-path org-file img-dir)
+                                          (file-exists-p deleted-disk-path))
+                                 (ignore-errors (delete-file deleted-disk-path)))
+
+                               ;; 4. Save Org buffer and refresh image display
+                               (save-buffer)
+                               (when deleted-disk-path
+                                 (org-writenotes--refresh-inline-image deleted-disk-path)))
+                           (set-marker sub-end nil))))
+                     (goto-char (cdr loc))
+                     (org-writenotes--parse-subtree-at-point))))))
+          (setq org-writenotes--active-node-id (plist-get snapshot :nodeId))
+          (unless org-writenotes--in-rpc-client
+            (org-writenotes--broadcast-notification "emacs.focusNode" snapshot))
+          snapshot)
       (org-writenotes--release-loc loc))))
+
+(defun org-writenotes--valid-stroke-path-xml-p (path-xml)
+  "Return non-nil if PATH-XML is a safe single `<path>' SVG element."
+  (and (stringp path-xml)
+       (let ((trimmed (string-trim path-xml)))
+         (and (not (let ((case-fold-search t))
+                     (string-match-p
+                      "<!\\|<script\\|<foreignobject\\|xlink:href\\|\\bhref[ \t\r\n]*="
+                      trimmed)))
+              (let ((case-fold-search nil))
+                (not (null (string-match-p
+                            "\\`<path\\(?:[ \t\r\n]+[^<>]*\\)?\\(?:/>\\|>[ \t\r\n]*</path>\\)\\'"
+                            trimmed))))))))
 
 (defun org-writenotes--handle-ink-delta (params)
   "Handle live stroke delta in PARAMS, updating in-memory SVG preview if enabled."
   (let* ((node-id (alist-get 'nodeId params))
          (filename (alist-get 'fileName params))
+         (bare-filename (when filename
+                          (org-writenotes--require-svgz-filename filename "ink.delta")))
          (path-xml (alist-get 'pathXml params))
          (stroke-id (alist-get 'strokeId params)))
+    (when (and path-xml (not (equal path-xml "")))
+      (unless (org-writenotes--valid-stroke-path-xml-p path-xml)
+        (org-writenotes--rpc-invalid-params
+         "Invalid or unsafe pathXml in ink.delta")))
     (when (and org-writenotes-live-stroke-preview
-               filename
-               path-xml
+               bare-filename
                (stringp path-xml)
                (not (string-empty-p path-xml)))
       (let* ((loc (when node-id (org-writenotes--locate-node node-id)))
@@ -912,24 +1139,23 @@ PARAMS contains:
                            (when loc (buffer-file-name (car loc)))
                          (org-writenotes--release-loc loc)))
              (img-dir (org-writenotes--resolve-image-dir org-file))
-             (bare-filename (file-name-nondirectory filename))
              (abs-path (expand-file-name bare-filename img-dir))
              (base-xml (or (gethash abs-path org-writenotes--live-svg-cache)
                            (org-writenotes--read-svgz-xml abs-path))))
         (when (and base-xml (string-match "</g>\\s-*</svg>\\s-*</svg>" base-xml))
           (let ((updated-xml
-                 (replace-match (concat "  " path-xml "\n</g>\n</svg>\n</svg>")
+                 (replace-match (concat "  " (string-trim path-xml) "\n</g>\n</svg>\n</svg>")
                                 t t base-xml)))
             (puthash abs-path updated-xml org-writenotes--live-svg-cache)
             (org-writenotes--refresh-inline-image abs-path)))))
-    (when (and node-id filename)
+    (when (and node-id bare-filename)
       (let ((peers (org-writenotes--peers-for-node node-id org-writenotes--in-rpc-client)))
         (when peers
           (let ((org-writenotes--clients peers))
             (org-writenotes--broadcast-notification
              "ink.delta"
              `(:nodeId ,node-id
-               :fileName ,filename
+               :fileName ,bare-filename
                :op ,(or (alist-get 'op params) "stroke_add")
                :strokeId ,(or stroke-id :null)
                :pathXml ,(or path-xml :null)
@@ -943,22 +1169,23 @@ Refresh the inline display and update the folded :WRITENOTES_OCR: drawer
 if OCR text is provided."
   (let* ((node-id (alist-get 'nodeId params))
          (filename (alist-get 'fileName params))
+         (bare-filename (org-writenotes--require-svgz-filename filename "ink.commit"))
          (b64 (alist-get 'svgzBase64 params))
+         (_ (unless (stringp b64)
+              (org-writenotes--rpc-invalid-params
+               "Missing svgzBase64 in ink.commit")))
          (ocr-text (alist-get 'ocrText params))
          (loc (org-writenotes--locate-node node-id))
          (has-loc (not (null loc)))
          (org-file (unwind-protect
                        (when loc (buffer-file-name (car loc)))
                      (org-writenotes--release-loc loc))))
-    (unless (and filename b64)
-      (error "Missing fileName or svgzBase64 in ink.commit"))
     (let* ((img-dir (org-writenotes--resolve-image-dir org-file))
-           (bare-filename (file-name-nondirectory filename))
            (abs-path (expand-file-name bare-filename img-dir))
            (raw-bytes (if (and org-writenotes--decoded-b64
-                                  (eq (car org-writenotes--decoded-b64) b64))
-                             (cdr org-writenotes--decoded-b64)
-                           (base64-decode-string b64))))
+                               (eq (car org-writenotes--decoded-b64) b64))
+                          (cdr org-writenotes--decoded-b64)
+                        (base64-decode-string b64))))
       (remhash abs-path org-writenotes--live-svg-cache)
       (org-writenotes--write-raw-bytes abs-path raw-bytes)
       (when has-loc
@@ -970,6 +1197,52 @@ if OCR text is provided."
       (org-writenotes--refresh-inline-image abs-path)
       (org-writenotes--notify-node-peers node-id org-writenotes--in-rpc-client)
       `(:savedPath ,abs-path :bytesWritten ,(length raw-bytes)))))
+
+(defun org-writenotes--handle-ink-get (params)
+  "Return base64 bytes, etag, and dimensions for the `.svgz' named in PARAMS."
+  (let* ((node-id (alist-get 'nodeId params))
+         (filename (alist-get 'fileName params))
+         (bare (org-writenotes--require-svgz-filename filename "ink.get"))
+         (_ (unless (equal filename bare)
+              (org-writenotes--rpc-invalid-params
+               "fileName in ink.get must be a bare .svgz name: %s" filename)))
+         (loc (when (and (stringp node-id) (not (string-empty-p node-id)))
+                (org-writenotes--locate-node node-id)))
+         (org-file (unwind-protect
+                       (when loc (buffer-file-name (car loc)))
+                     (org-writenotes--release-loc loc)))
+         (img-dir (org-writenotes--resolve-image-dir org-file t))
+         (abs-path (expand-file-name bare img-dir)))
+    (unless (and (file-exists-p abs-path)
+                 (org-writenotes--allowed-sketch-delete-path-p abs-path nil img-dir))
+      (org-writenotes--rpc-invalid-params
+       "Sketch not found in image directory: %s" bare))
+    (let* ((cached (org-writenotes--svgz-cache-get abs-path))
+           (pair (unless cached
+                   (org-writenotes--read-and-repair-svgz abs-path)))
+           (meta (if cached
+                     (nth 1 cached)
+                   (org-writenotes--extract-svg-meta (cdr pair))))
+           (b64 (if cached
+                    (nth 2 cached)
+                  (when (car pair) (base64-encode-string (car pair) t))))
+           (etag (if cached
+                     (nth 3 cached)
+                   (when (car pair) (secure-hash 'sha1 (car pair)))))
+           (proc org-writenotes--in-rpc-client))
+      (when (and (not cached) b64)
+        (org-writenotes--svgz-cache-put abs-path meta b64 etag))
+      (when (and (processp proc) (stringp etag))
+        (let ((ht (or (process-get proc 'pushed-etags)
+                      (let ((new-ht (make-hash-table :test 'equal)))
+                        (process-put proc 'pushed-etags new-ht)
+                        new-ht))))
+          (puthash bare etag ht)))
+      `(:fileName ,bare
+        :svgzBase64 ,(or b64 "")
+        :etag ,(or etag :null)
+        :width ,(nth 0 meta)
+        :height ,(nth 1 meta)))))
 
 (provide 'org-writenotes-handlers)
 ;;; org-writenotes-handlers.el ends here

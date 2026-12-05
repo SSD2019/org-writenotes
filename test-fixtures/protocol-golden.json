@@ -12,7 +12,7 @@
   "inkCommit": {
     "method": "ink.commit",
     "params": {
-      "nodeId": "file:test.org::id:abc-123",
+      "nodeId": "file:/tmp/test.org::id:abc-123",
       "fileName": "diagram.svgz",
       "width": 1200,
       "height": 600,

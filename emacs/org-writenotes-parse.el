@@ -101,13 +101,20 @@ Return `(buffer . marker)' or nil."
         ;; Node ids from a client name a file directly: only open Org files.
         (when (and org-writenotes--in-rpc-client
                    (not (and (file-name-absolute-p file)
-                             (string-match-p "\\.org\\'" file))))
+                             (string-match-p
+                              "\\.org\\(?:\\.gpg\\|\\.age\\|_archive\\)?\\'"
+                              file))))
           (org-writenotes--rpc-error org-writenotes-rpc-invalid-params
                                      "Node id must name an absolute .org file: %s"
                                      file))
         (when (and file (file-exists-p file))
           (let ((buf (find-file-noselect file)))
             (with-current-buffer buf
+              (when (and (not (derived-mode-p 'org-mode))
+                         (string-match-p
+                          "\\.org\\(?:\\.gpg\\|\\.age\\|_archive\\)?\\'"
+                          file))
+                (delay-mode-hooks (org-mode)))
               (save-excursion
                 (save-restriction
                   (widen)

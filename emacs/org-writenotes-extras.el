@@ -28,8 +28,9 @@
   "Wire protocol version spoken by this Emacs server.")
 
 (defconst org-writenotes--capabilities
-  ["ink.commit.etag" "ink.commit.dedupe" "ink.history" "ink.revert" "ink.resolveConflict"
-    "auth.ratelimit"]
+  ["ink.commit.etag" "ink.commit.dedupe" "ink.history" "ink.revert"
+   "ink.resolveConflict" "auth.ratelimit" "ink.get" "ink.recognizeSvg"
+   "ink.saveAudio" "node.insertParagraph" "node.insertChecklist"]
   "Capabilities advertised to clients in `session.hello'.")
 
 (defcustom org-writenotes-max-auth-failures 5
@@ -114,14 +115,15 @@ If FORCE is non-nil, create a snapshot regardless of interval."
           (secure-hash 'sha1 (org-writenotes--read-raw-bytes abs))))))
 
 (defun org-writenotes--resolve-sketch-path (params)
-  "Resolve absolute sketch path from nodeId/fileName in PARAMS."
-  (let* ((loc (org-writenotes--locate-node (alist-get 'nodeId params)))
+  "Resolve absolute sketch path from nodeId and fileName in PARAMS."
+  (let* ((bare (org-writenotes--require-svgz-filename
+                (alist-get 'fileName params)))
+         (loc (org-writenotes--locate-node (alist-get 'nodeId params)))
          (org-file (unwind-protect
                        (when loc (buffer-file-name (car loc)))
                      (org-writenotes--release-loc loc)))
          (org-writenotes--resolve-image-dir-no-create t))
-    (expand-file-name (file-name-nondirectory (alist-get 'fileName params))
-                      (org-writenotes--resolve-image-dir org-file))))
+    (expand-file-name bare (org-writenotes--resolve-image-dir org-file))))
 
 (defun org-writenotes--handle-ink-history (params)
   "Return snapshot names for the sketch in PARAMS."
@@ -247,6 +249,8 @@ previous file is snapshotted and the conflict copy moved into `.history/'."
 (defun org-writenotes--ink-commit-around (orig params)
   "Wrap ORIG `ink.commit' handler with dedupe, conflict detection and history.
 PARAMS is the RPC parameter alist."
+  (org-writenotes--require-svgz-filename
+   (alist-get 'fileName params) "ink.commit")
   (let* ((b64 (alist-get 'svgzBase64 params))
          (abs (and (alist-get 'fileName params) b64
                    (org-writenotes--resolve-sketch-path params)))
@@ -292,11 +296,81 @@ PARAMS is the RPC parameter alist."
 
 ;;; A4 / A6: extra RPC methods and session.hello extensions ---------------------
 
+(defun org-writenotes--handle-save-audio (params)
+  "Save `.m4a' or `.wav' audio and optional sessions JSON from PARAMS atomically."
+  (let* ((node-id (alist-get 'nodeId params))
+         (raw-audio (or (alist-get 'audioFileName params)
+                        (let ((fn (alist-get 'fileName params)))
+                          (and (stringp fn)
+                               (string-match-p "\\.\\(?:m4a\\|wav\\)\\'" (downcase fn))
+                               fn))))
+         (bare-audio (and (stringp raw-audio)
+                          (file-name-nondirectory raw-audio)))
+         (_ (unless (and (stringp bare-audio)
+                         (not (string-empty-p bare-audio))
+                         (equal raw-audio bare-audio)
+                         (not (string-match-p "\\.\\." bare-audio))
+                         (string-match-p "\\.\\(?:m4a\\|wav\\)\\'"
+                                         (downcase bare-audio)))
+              (org-writenotes--rpc-invalid-params
+               "Invalid audioFileName (must be a bare .m4a or .wav name): %s"
+               raw-audio)))
+         (audio-b64 (or (alist-get 'audioBase64 params)
+                        (alist-get 'dataBase64 params)
+                        (alist-get 'base64 params)))
+         (_ (unless (and (stringp audio-b64) (not (string-empty-p audio-b64)))
+              (org-writenotes--rpc-invalid-params
+               "Missing audioBase64 payload in ink.saveAudio")))
+         (audio-bytes
+          (condition-case nil
+              (base64-decode-string audio-b64)
+            (error
+             (org-writenotes--rpc-invalid-params
+              "Malformed base64 payload in ink.saveAudio"))))
+         (loc (when (and (stringp node-id) (not (string-empty-p node-id)))
+                (org-writenotes--locate-node node-id)))
+         (org-file (unwind-protect
+                       (when loc (buffer-file-name (car loc)))
+                     (org-writenotes--release-loc loc)))
+         (img-dir (org-writenotes--resolve-image-dir org-file))
+         (audio-dir (expand-file-name ".audio" img-dir))
+         (saved-path (expand-file-name bare-audio audio-dir))
+         (has-sessions (or (assq 'sessionsJson params)
+                           (assq 'sessions params)))
+         (sessions-raw (or (alist-get 'sessionsJson params)
+                           (alist-get 'sessions params))))
+    (org-writenotes--write-raw-bytes-atomic saved-path audio-bytes)
+    (when (and has-sessions sessions-raw)
+      (let* ((raw-sketch (or (alist-get 'sketchFileName params)
+                             (let ((fn (alist-get 'fileName params)))
+                               (and (stringp fn)
+                                    (not (equal fn raw-audio))
+                                    fn))
+                             bare-audio))
+             (sketch-base (file-name-sans-extension
+                           (file-name-nondirectory raw-sketch)))
+             (_ (unless (and (stringp sketch-base)
+                             (not (string-empty-p sketch-base))
+                             (not (string-match-p "[/\\\\]\\|\\.\\." sketch-base)))
+                  (org-writenotes--rpc-invalid-params
+                   "Invalid sketch base name for sessions JSON: %s"
+                   raw-sketch)))
+             (sessions-str (if (stringp sessions-raw)
+                               sessions-raw
+                             (json-encode sessions-raw)))
+             (sessions-path (expand-file-name
+                             (concat sketch-base ".sessions.json")
+                             audio-dir)))
+        (org-writenotes--write-raw-bytes-atomic
+         sessions-path (encode-coding-string sessions-str 'utf-8))))
+    `(:ok t :savedPath ,saved-path)))
+
 (defconst org-writenotes--extra-rpc-methods
   `(("ink.history" . org-writenotes--handle-ink-history)
     ("ink.revert"  . org-writenotes--handle-ink-revert)
     ("ink.conflictInfo" . org-writenotes--handle-ink-conflict-info)
     ("ink.resolveConflict" . org-writenotes--handle-ink-resolve-conflict)
+    ("ink.saveAudio" . org-writenotes--handle-save-audio)
     ("node.flagFlashcard" . org-writenotes--handle-flag-flashcard)
     ("presence.list" . org-writenotes--handle-presence-list))
   "Additional JSON-RPC methods handled by this module.")
@@ -433,8 +507,15 @@ A link is repaired when exactly one file with the same basename exists."
       (org-writenotes--release-loc loc))))
 
 (defun org-writenotes--handle-flag-flashcard (params)
-  "Handle the `node.flagFlashcard' RPC with PARAMS from the tablet companion."
+  "Handle the `node.flagFlashcard' RPC with PARAMS from the tablet companion.
+When `flagged' is present in PARAMS, enable or disable the flashcard tag
+explicitly; when omitted, toggle the tag."
   (let* ((node-id (alist-get 'nodeId params))
+         (has-flagged (assq 'flagged params))
+         (tag-arg (cond
+                   ((not has-flagged) nil)
+                   ((org-writenotes--json-truthy-p (cdr has-flagged)) 'on)
+                   (t 'off)))
          (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
@@ -445,13 +526,21 @@ A link is repaired when exactly one file with the same basename exists."
             (save-excursion
               (goto-char (cdr loc))
               (org-back-to-heading t)
-              (org-toggle-tag org-writenotes-drill-tag 'on)
-              (org-set-property "DRILL_CARD_TYPE" "simple")
-              (save-buffer)
-              (let ((snapshot (org-writenotes--parse-subtree-at-point)))
-                (org-writenotes--broadcast-to-node-peers
-                 "emacs.nodeModified" snapshot (plist-get snapshot :nodeId))
-                `(:success t :nodeId ,node-id :tag ,org-writenotes-drill-tag)))))
+              (org-toggle-tag org-writenotes-drill-tag tag-arg)
+              (let ((now-flagged (not (null (member org-writenotes-drill-tag
+                                                    (org-get-tags nil t))))))
+                (if now-flagged
+                    (org-set-property "DRILL_CARD_TYPE" "simple")
+                  (when (equal (org-entry-get (point) "DRILL_CARD_TYPE") "simple")
+                    (org-delete-property "DRILL_CARD_TYPE")))
+                (save-buffer)
+                (let ((snapshot (org-writenotes--parse-subtree-at-point)))
+                  (org-writenotes--broadcast-to-node-peers
+                   "emacs.nodeModified" snapshot (plist-get snapshot :nodeId))
+                  `(:success t
+                    :flagged ,(if now-flagged t :false)
+                    :nodeId ,node-id
+                    :tag ,org-writenotes-drill-tag))))))
       (org-writenotes--release-loc loc))))
 
 ;;; C5: Inline preview cache keyed by file mtime + size ---------------------
@@ -495,6 +584,9 @@ A link is repaired when exactly one file with the same basename exists."
   (let ((ts-ip (org-writenotes--get-tailscale-ip)))
     (unless ts-ip
       (user-error "Tailscale IPv4 address not found; ensure Tailscale is running"))
+    (unless (and (stringp org-writenotes--session-token)
+                 (not (string-empty-p org-writenotes--session-token)))
+      (setq org-writenotes--session-token (org-writenotes--generate-token)))
     (setq org-writenotes-host ts-ip)
     (when (and org-writenotes--server-proc (process-live-p org-writenotes--server-proc))
       (org-writenotes-stop-server))
@@ -903,15 +995,18 @@ When the popup saves or exits, the inline `.svgz' image in Emacs is refreshed."
 (define-key org-writenotes-command-map (kbd "d") #'org-writenotes-connect-linux)
 (define-key org-writenotes-command-map (kbd "s") #'org-writenotes-popup-sketch-at-point)
 
-;;; F2: iPadOS Companion Connection (LAN / Tailscale QR + USB iproxy) --------
+;;; F2: iPadOS Companion Connection (LAN / Tailscale / USB Network QR) -------
 
 (defcustom org-writenotes-ipad-usb-command "iproxy"
-  "Executable used for USB port forwarding to an iPad via `libimobiledevice'."
+  "Legacy executable setting retained for compatibility; unused for iPad->host.
+Unlike Android `adb reverse', `iproxy' forwards host->device rather than
+device->host.  Over USB, iPadOS connects to the host's Personal Hotspot or
+`usbmux' local Ethernet-over-USB IP address directly."
   :type 'string
   :group 'org-writenotes)
 
 (defvar org-writenotes--ipad-tunnel-proc nil
-  "Process handle for optional `iproxy' USB port forwarding to iPadOS.")
+  "Unused legacy process slot kept for variable compatibility.")
 
 (defun org-writenotes--format-ipad-connect-uri (host port &optional token)
   "Format an `orgwritenotes://connect' deep-link URI for iPadOS with HOST and PORT.
@@ -923,41 +1018,52 @@ Optional TOKEN is included if non-nil."
 
 ;;;###autoload
 (defun org-writenotes-connect-ipad (&optional use-usb)
-  "Start the server and display pairing info / deep-link QR for iPadOS.
-With prefix arg USE-USB (or when `iproxy' is requested), also starts a USB
-port-forwarding tunnel via `libimobiledevice'."
+  "Start the server on `0.0.0.0' and show pairing QR and deep link for iPadOS.
+Always enforces a 256-bit session token.  With prefix arg USE-USB, include
+instructions for connecting over iPadOS USB Personal Hotspot / `usbmux'
+Ethernet-over-USB local IP (note: `iproxy' only forwards host->device and
+cannot forward iPad->Emacs WebSocket connections)."
   (interactive "P")
+  (unless (and (stringp org-writenotes--session-token)
+               (not (string-empty-p org-writenotes--session-token)))
+    (setq org-writenotes--session-token (org-writenotes--generate-token)))
+  (setq org-writenotes-host "0.0.0.0")
   (unless (and org-writenotes--server-proc
-               (process-live-p org-writenotes--server-proc))
+               (process-live-p org-writenotes--server-proc)
+               (equal org-writenotes--bound-host "0.0.0.0"))
     (org-writenotes-start-server))
-  (when (and use-usb (executable-find org-writenotes-ipad-usb-command))
-    (when (and org-writenotes--ipad-tunnel-proc
-               (process-live-p org-writenotes--ipad-tunnel-proc))
-      (delete-process org-writenotes--ipad-tunnel-proc))
-    (let ((port-str (number-to-string org-writenotes-port)))
-      (setq org-writenotes--ipad-tunnel-proc
-            (start-process "org-writenotes-iproxy" "*Org-WriteNotes iproxy*"
-                           org-writenotes-ipad-usb-command port-str port-str))))
-  (let* ((host (or (org-writenotes--get-tailscale-ip)
+  (let* ((host (or (and (not use-usb) (org-writenotes--get-tailscale-ip))
                    (and (fboundp 'org-writenotes--detect-lan-ip)
                         (org-writenotes--detect-lan-ip))
-                   org-writenotes-host
+                   (and (not use-usb) (org-writenotes--get-tailscale-ip))
                    "127.0.0.1"))
          (token (or org-writenotes--session-token ""))
+         (ws-url (format "ws://%s:%d" host org-writenotes-port))
+         (qr-json (json-serialize
+                   `(:v 1 :url ,ws-url :token ,token)))
          (uri (org-writenotes--format-ipad-connect-uri
-               (if use-usb "127.0.0.1" host) org-writenotes-port token))
+               host org-writenotes-port token))
          (buf (get-buffer-create "*Org-WriteNotes iPadOS Pairing*")))
     (with-current-buffer buf
       (read-only-mode -1)
       (erase-buffer)
       (insert "=== Org-WriteNotes iPadOS Companion Pairing ===\n\n")
-      (insert (format "Host           : %s\n" (if use-usb "127.0.0.1 (USB iproxy)" host)))
+      (insert (format "Host           : %s%s\n"
+                      host
+                      (if use-usb " (USB Personal Hotspot / usbmux subnet)" "")))
       (insert (format "Port           : %d\n" org-writenotes-port))
+      (insert (format "WebSocket URL  : %s\n" ws-url))
       (insert (format "Session Token  : %s\n" token))
+      (insert (format "QR Payload     : %s\n" qr-json))
       (insert (format "iPadOS URI     : %s\n\n" uri))
+      (when use-usb
+        (insert "USB Networking : Connect the iPad via USB with Personal Hotspot or\n"
+                "                 usbmux Ethernet-over-USB enabled, then point the\n"
+                "                 iPad app to this computer's USB/LAN IP above.\n"
+                "                 (`iproxy' is host->device only and is not used.)\n\n"))
       (when (executable-find "qrencode")
         (insert (shell-command-to-string
-                 (format "qrencode -t UTF8 %s" (shell-quote-argument uri))))
+                 (format "qrencode -t UTF8 %s" (shell-quote-argument qr-json))))
         (insert "\n"))
       (read-only-mode 1))
     (pop-to-buffer buf)

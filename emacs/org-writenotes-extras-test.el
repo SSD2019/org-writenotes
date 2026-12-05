@@ -125,9 +125,13 @@
     (should data)
     (should (= (alist-get 'protocolVersion data) 2))
     (let* ((handshake (alist-get 'handshake data))
-           (params (alist-get 'params handshake)))
+           (params (alist-get 'params handshake))
+           (commit (alist-get 'inkCommit data))
+           (commit-params (alist-get 'params commit)))
       (should (equal (alist-get 'method handshake) "session.hello"))
-      (should (= (alist-get 'protocolVersion params) 2)))))
+      (should (= (alist-get 'protocolVersion params) 2))
+      (should (equal (alist-get 'nodeId commit-params)
+                     "file:/tmp/test.org::id:abc-123")))))
 
 (ert-deftest org-writenotes-extras-mtime-cache ()
   "C5: cache hits only while the file mtime is unchanged."
@@ -276,17 +280,21 @@
         (delete-process dummy-proc)))))
 
 (ert-deftest org-writenotes-extras-ipad-commands ()
-  "F2: iPadOS pairing URI generation and command keybinding work as expected."
+  "F2: iPadOS pairing URI generation, host binding, and command keybinding work."
   (should (eq (lookup-key org-writenotes-command-map (kbd "i"))
               #'org-writenotes-connect-ipad))
   (let ((uri (org-writenotes--format-ipad-connect-uri "100.64.1.12" 9876 "tok123")))
     (should (equal uri "orgwritenotes://connect?host=100.64.1.12&port=9876&token=tok123")))
   (let ((org-writenotes--session-token "secret-ipad-tok")
+        (org-writenotes-host "127.0.0.1")
+        (org-writenotes--bound-host "127.0.0.1")
         (org-writenotes-port 9876))
     (cl-letf (((symbol-function 'org-writenotes-start-server) #'ignore)
               ((symbol-function 'org-writenotes--get-tailscale-ip) (lambda () "100.88.1.9"))
               ((symbol-function 'pop-to-buffer) #'ignore))
       (let ((generated (org-writenotes-connect-ipad nil)))
+        (should (equal org-writenotes-host "0.0.0.0"))
+        (should (org-writenotes--token-required-p))
         (should (equal generated
                        "orgwritenotes://connect?host=100.88.1.9&port=9876&token=secret-ipad-tok"))))))
 
@@ -439,5 +447,75 @@
         (delete-process client-a)
         (delete-process client-b)
         (delete-process client-c)))))
+
+(ert-deftest org-writenotes-extras-flag-and-unflag-flashcard ()
+  "`node.flagFlashcard' supports explicit on (`t'), off (`:json-false'/nil), and toggle."
+  (org-writenotes-test--with-dir d
+    (let* ((org-file (expand-file-name "cards.org" d))
+           (nid (format "file:%s::id:card-1" org-file)))
+      (with-current-buffer (find-file-noselect org-file)
+        (org-mode)
+        (insert "* Study Heading\n:PROPERTIES:\n:ID: card-1\n:END:\nBody.\n")
+        (basic-save-buffer)
+        (unwind-protect
+            (progn
+              ;; Flag on explicitly
+              (let ((r1 (org-writenotes--handle-flag-flashcard
+                         `((nodeId . ,nid) (flagged . t)))))
+                (should (eq (plist-get r1 :flagged) t))
+                (goto-char (point-min))
+                (should (member "drill" (org-get-tags nil t))))
+              ;; Unflag explicitly via :json-false
+              (let ((r2 (org-writenotes--handle-flag-flashcard
+                         `((nodeId . ,nid) (flagged . :json-false)))))
+                (should (eq (plist-get r2 :flagged) :false))
+                (goto-char (point-min))
+                (should-not (member "drill" (org-get-tags nil t)))
+                (should-not (org-entry-get (point) "DRILL_CARD_TYPE")))
+              ;; Omitted `flagged' toggles on then off
+              (let ((r3 (org-writenotes--handle-flag-flashcard `((nodeId . ,nid)))))
+                (should (eq (plist-get r3 :flagged) t)))
+              (let ((r4 (org-writenotes--handle-flag-flashcard `((nodeId . ,nid)))))
+                (should (eq (plist-get r4 :flagged) :false))))
+          (set-buffer-modified-p nil)
+          (kill-buffer))))))
+
+(ert-deftest org-writenotes-extras-save-audio-and-capabilities ()
+  "`ink.saveAudio' writes `.m4a'/`.wav' and `.sessions.json' atomically and rejects bad names."
+  (dolist (cap '("ink.get" "ink.recognizeSvg" "ink.saveAudio"
+                 "node.insertParagraph" "node.insertChecklist"))
+    (should (cl-find cap org-writenotes--capabilities :test #'equal)))
+  (org-writenotes-test--with-dir d
+    (let* ((org-file (expand-file-name "audio.org" d))
+           (nid (format "file:%s::id:aud-1" org-file)))
+      (with-current-buffer (find-file-noselect org-file)
+        (org-mode)
+        (insert "* Lecture\n:PROPERTIES:\n:ID: aud-1\n:END:\n")
+        (basic-save-buffer)
+        (unwind-protect
+            (progn
+              (let* ((res (org-writenotes--handle-save-audio
+                           `((nodeId . ,nid)
+                             (fileName . "lecture-1.svgz")
+                             (audioFileName . "clip1.m4a")
+                             (audioBase64 . ,(base64-encode-string "m4a-bytes" t))
+                             (sessionsJson . "{\"clips\":[\"clip1.m4a\"]}"))))
+                     (saved (plist-get res :savedPath))
+                     (sess (expand-file-name "writenotes/.audio/lecture-1.sessions.json" d)))
+                (should (eq (plist-get res :ok) t))
+                (should (file-exists-p saved))
+                (should (equal (org-writenotes--read-raw-bytes saved) "m4a-bytes"))
+                (should (file-exists-p sess)))
+              ;; Reject non-audio extension or path traversal
+              (should-error
+               (org-writenotes--handle-save-audio
+                `((nodeId . ,nid) (audioFileName . "evil.sh") (audioBase64 . "eA==")))
+               :type 'org-writenotes-rpc-error)
+              (should-error
+               (org-writenotes--handle-save-audio
+                `((nodeId . ,nid) (audioFileName . "../clip.wav") (audioBase64 . "eA==")))
+               :type 'org-writenotes-rpc-error))
+          (set-buffer-modified-p nil)
+          (kill-buffer))))))
 
 

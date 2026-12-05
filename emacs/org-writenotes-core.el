@@ -33,9 +33,10 @@ Use \"127.0.0.1\" for ADB USB debugging, or \"0.0.0.0\" for LAN/Tailscale."
   :group 'org-writenotes)
 
 (defcustom org-writenotes-require-session-token nil
-  "Whether non-loopback clients must present the session token.
-When nil, LAN / Tailscale clients may connect without a token.  The token is
-still generated and shown in the pairing QR code."
+  "Whether loopback clients must also present the session token.
+Non-loopback `org-writenotes-host' bindings always require a valid token.
+When non-nil, loopback clients (`127.0.0.1', `localhost', `::1') must
+present `org-writenotes--session-token' as well."
   :type 'boolean
   :group 'org-writenotes)
 
@@ -220,6 +221,17 @@ A model is downloaded on first use."
           (string :tag "Other (Hugging Face id or local path)"))
   :group 'org-writenotes)
 
+(defcustom org-writenotes-ocr-daemon-idle-timeout 900
+  "Seconds of inactivity before stopping the warm TrOCR daemon process.
+Set to nil or 0 to keep the daemon running until the server stops."
+  :type '(choice number (const nil))
+  :group 'org-writenotes)
+
+(defcustom org-writenotes-ocr-rpc-timeout 60
+  "Maximum seconds `ink.recognizeSvg' waits for a reply from the OCR helper."
+  :type 'number
+  :group 'org-writenotes)
+
 (defvar org-writenotes--last-theme-is-dark nil
   "Last known background mode of Emacs (t for dark, nil for light).")
 
@@ -292,6 +304,12 @@ Point and restriction are restored and LOC's marker is released afterwards."
 (defconst org-writenotes-rpc-unauthenticated -32001
   "JSON-RPC error code for a missing or failed `session.hello'.")
 
+(defconst org-writenotes-rpc-cancelled -32002
+  "JSON-RPC error code when an operation is cancelled in Emacs via `quit'.")
+
+(defconst org-writenotes-rpc-unavailable -32003
+  "JSON-RPC error code when an optional local helper is not installed.")
+
 (define-error 'org-writenotes-rpc-error "Org-WriteNotes RPC error")
 
 (defun org-writenotes--rpc-error (code format-string &rest args)
@@ -300,12 +318,66 @@ The message is FORMAT-STRING formatted with ARGS."
   (signal 'org-writenotes-rpc-error
           (list code (apply #'format-message format-string args))))
 
+(defun org-writenotes--rpc-invalid-params (format-string &rest args)
+  "Signal an invalid-parameters (`-32602') RPC error.
+The message is FORMAT-STRING formatted with ARGS."
+  (apply #'org-writenotes--rpc-error
+         org-writenotes-rpc-invalid-params format-string args))
+
 (defun org-writenotes--rpc-error-object (err)
   "Return the JSON-RPC `error' plist for the condition ERR."
   (if (eq (car err) 'org-writenotes-rpc-error)
       `(:code ,(nth 1 err) :message ,(nth 2 err))
     `(:code ,org-writenotes-rpc-internal-error
       :message ,(error-message-string err))))
+
+(defun org-writenotes--loopback-host-p (host)
+  "Return non-nil if HOST names a loopback interface."
+  (member (downcase (string-trim (or host "127.0.0.1")))
+          '("127.0.0.1" "localhost" "::1")))
+
+(defun org-writenotes--loopback-peer-p (proc)
+  "Return non-nil if network client PROC connected from a loopback address."
+  (let ((remote (and (processp proc)
+                     (ignore-errors (process-contact proc :remote)))))
+    (cond
+     ((vectorp remote)
+      (or (and (= (length remote) 5)
+               (= (aref remote 0) 127))
+          (and (= (length remote) 9)
+               (= (aref remote 0) 0) (= (aref remote 1) 0)
+               (= (aref remote 2) 0) (= (aref remote 3) 0)
+               (= (aref remote 4) 0) (= (aref remote 5) 0)
+               (= (aref remote 6) 0) (= (aref remote 7) 1))))
+     ((and (consp remote) (stringp (car remote)))
+      (org-writenotes--loopback-host-p (car remote)))
+     (t nil))))
+
+(defun org-writenotes--token-required-p (&optional proc)
+  "Return non-nil when clients must present the session token.
+Required when `org-writenotes-require-session-token' is non-nil or when
+`org-writenotes-host' is not a loopback address (unless PROC connected
+from a loopback peer, e.g. over `adb reverse')."
+  (or org-writenotes-require-session-token
+      (and (not (org-writenotes--loopback-host-p org-writenotes-host))
+           (not (org-writenotes--loopback-peer-p proc)))))
+
+(defun org-writenotes--require-svgz-filename (filename &optional context)
+  "Validate that FILENAME has a non-empty `.svgz' basename and return it.
+Signal `-32602' with optional CONTEXT when FILENAME is missing, traverses
+parent directories, or does not end with `.svgz'."
+  (let ((bare (and (stringp filename) (file-name-nondirectory filename))))
+    (unless (and (stringp bare)
+                 (not (string-empty-p bare))
+                 (not (string-match-p
+                       "\\(?:\\`\\|[/\\\\]\\)\\.\\.\\(?:[/\\\\]\\|\\'\\)"
+                       filename))
+                 (string-match-p "\\.svgz\\'" (downcase bare)))
+      (org-writenotes--rpc-invalid-params
+       "Invalid .svgz fileName%s: %s"
+       (if context (format " in %s" context) "")
+       filename))
+    bare))
 
 (provide 'org-writenotes-core)
 ;;; org-writenotes-core.el ends here

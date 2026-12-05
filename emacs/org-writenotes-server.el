@@ -11,6 +11,7 @@
 (require 'org-writenotes-theme)
 (require 'org-writenotes-parse)
 (require 'org-writenotes-ws)
+(require 'org-writenotes-ocr)
 (require 'org-writenotes-handlers)
 
 (defcustom org-writenotes-adb-watchdog-interval 10
@@ -48,23 +49,24 @@ hello reply reaches the client before the first `emacs.focusNode'."
 
 (defun org-writenotes--handle-session-hello (params)
   "Authenticate the calling client with PARAMS and describe this Emacs."
-  (let ((proc org-writenotes--in-rpc-client)
-        (token (alist-get 'token params)))
-    ;; Validate token on non-loopback bindings
-    (when (and org-writenotes-require-session-token
-               (not (member (or org-writenotes--bound-host org-writenotes-host)
-                            '("127.0.0.1" "localhost")))
-               org-writenotes--session-token
-               (not (equal token org-writenotes--session-token)))
+  (let* ((proc org-writenotes--in-rpc-client)
+         (token (alist-get 'token params))
+         (valid-token-p (and (stringp org-writenotes--session-token)
+                             (not (string-empty-p org-writenotes--session-token))
+                             (stringp token)
+                             (equal token org-writenotes--session-token))))
+    (when (and (org-writenotes--token-required-p proc)
+               (not valid-token-p))
       (org-writenotes--rpc-error org-writenotes-rpc-unauthenticated
                                  "Authentication failed: invalid session token"))
-    (process-put proc :authed t)
     (when (processp proc)
+      (process-put proc :authed t)
+      (process-put proc :authed-without-token (not valid-token-p))
       (cl-pushnew proc org-writenotes--clients)
       (when (and org-writenotes--active-node-id
                  (not (process-get proc 'active-node)))
-        (process-put proc 'active-node org-writenotes--active-node-id)))
-    (run-at-time 0 nil #'org-writenotes--greet-client proc)
+        (process-put proc 'active-node org-writenotes--active-node-id))
+      (run-at-time 0 nil #'org-writenotes--greet-client proc))
     `(:emacsVersion ,emacs-version
       :orgVersion ,(org-version)
       :imageDir ,org-writenotes-image-dir
@@ -106,10 +108,14 @@ hello reply reaches the client before the first `emacs.focusNode'."
     ("node.insertOcrText"       . org-writenotes--handle-insert-ocr-text)
     ("sketch.listGallery"       . org-writenotes--handle-list-gallery)
     ("node.updateHeader"        . org-writenotes--handle-update-header)
+    ("node.insertParagraph"     . org-writenotes--handle-insert-paragraph)
+    ("node.insertChecklist"     . org-writenotes--handle-insert-checklist)
     ("node.updateParagraph"     . org-writenotes--handle-update-paragraph)
     ("node.setProperty"         . org-writenotes--handle-set-property)
     ("node.insertInkBlock"      . org-writenotes--handle-insert-ink-block)
     ("node.deleteInkBlock"      . org-writenotes--handle-delete-ink-block)
+    ("ink.get"                  . org-writenotes--handle-ink-get)
+    ("ink.recognizeSvg"         . org-writenotes--handle-recognize-svg)
     ("ink.delta"                . org-writenotes--handle-ink-delta)
     ("ink.laser"                . org-writenotes--handle-ink-laser)
     ("ink.commit"               . org-writenotes--handle-ink-commit))
@@ -139,7 +145,12 @@ returns the result plist.  Add methods with
                (param-node (and (listp params) (alist-get 'nodeId params)))
                (result nil))
           (setq req-id id)
-          (unless (or (equal method "session.hello") (process-get proc :authed))
+          (unless (or (equal method "session.hello")
+                      (and (process-get proc :authed)
+                           (not (and (org-writenotes--token-required-p proc)
+                                     (process-get proc :authed-without-token)))))
+            (when (and (processp proc) (process-get proc :authed-without-token))
+              (process-put proc :authed nil))
             (org-writenotes--rpc-error org-writenotes-rpc-unauthenticated
                                        "Not authenticated: send session.hello first"))
           (when (and (processp proc) (stringp param-node))
@@ -167,8 +178,19 @@ returns the result plist.  Add methods with
                          (stringp (alist-get 'parentId params)))
                 (org-writenotes--notify-node-peers
                  (alist-get 'parentId params) proc)))))
+      (quit
+       (let ((inhibit-quit t)
+             (err-obj `(:code ,org-writenotes-rpc-cancelled
+                        :message "Cancelled in Emacs")))
+         (setq quit-flag nil)
+         (message "[Org-WriteNotes] RPC Cancelled in Emacs")
+         (when req-id
+           (org-writenotes--ws-send-json
+            proc
+            `(:jsonrpc "2.0" :id ,req-id :error ,err-obj)))))
       (error
-       (let ((err-obj (org-writenotes--rpc-error-object err)))
+       (let ((inhibit-quit t)
+             (err-obj (org-writenotes--rpc-error-object err)))
          (message "[Org-WriteNotes] RPC Error: %s" (plist-get err-obj :message))
          (when req-id
            (org-writenotes--ws-send-json

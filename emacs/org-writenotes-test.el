@@ -643,5 +643,347 @@ ORG-TEXT is the content of the Org file; the OCR helper counts as installed."
     (org-writenotes--broadcast-notification "emacs.themeChanged" '(:isDark t))
     (should (null org-writenotes--ws-frame-cache))))
 
+(ert-deftest org-writenotes-test-delete-ink-block-path-traversal-rejected ()
+  "Path traversal or non-.svgz targets in `node.deleteInkBlock' return -32602 and never delete outside files."
+  (let* ((root (make-temp-file "org-wn-del-" t))
+         (sub (expand-file-name "notes/sub" root))
+         (org-file (expand-file-name "doc.org" sub))
+         (victim-svgz (expand-file-name "victim.svgz" root))
+         (victim-txt (expand-file-name "writenotes/secret.txt" sub))
+         (valid-svgz (expand-file-name "writenotes/valid.svgz" sub)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "writenotes" sub) t)
+          (with-temp-file victim-svgz (insert "keep-me"))
+          (with-temp-file victim-txt (insert "keep-txt"))
+          (org-writenotes--create-blank-svgz valid-svgz 800 400 40 40)
+          (with-temp-file org-file
+            (insert "* Heading\n:PROPERTIES:\n:ID: del-sec-1\n:END:\n"
+                    "[[file:../../victim.svgz]]\n"
+                    "[[file:./writenotes/valid.svgz]]\n"))
+          (let ((nid (format "file:%s::id:del-sec-1" org-file)))
+            (org-writenotes-test--with-client proc
+              ;; 1. Non-.svgz filename -> -32602
+              (let ((r1 (car (org-writenotes-test--rpc
+                              proc `(:jsonrpc "2.0" :id 1 :method "node.deleteInkBlock"
+                                     :params (:nodeId ,nid :fileName "secret.txt"))))))
+                (should (= (plist-get (plist-get r1 :error) :code) -32602))
+                (should (file-exists-p victim-txt)))
+              ;; 2. Traversal in fileName -> -32602
+              (let ((r2 (car (org-writenotes-test--rpc
+                              proc `(:jsonrpc "2.0" :id 2 :method "node.deleteInkBlock"
+                                     :params (:nodeId ,nid :fileName "../../victim.svgz"))))))
+                (should (= (plist-get (plist-get r2 :error) :code) -32602))
+                (should (file-exists-p victim-svgz)))
+              ;; 3. Traversal in linkText / buffer link -> -32602 and file untouched
+              (let ((r3 (car (org-writenotes-test--rpc
+                              proc `(:jsonrpc "2.0" :id 3 :method "node.deleteInkBlock"
+                                     :params (:nodeId ,nid :fileName "victim.svgz"
+                                              :linkText "[[file:../../victim.svgz]]"))))))
+                (should (= (plist-get (plist-get r3 :error) :code) -32602))
+                (should (file-exists-p victim-svgz)))
+              (let ((r4 (car (org-writenotes-test--rpc
+                              proc `(:jsonrpc "2.0" :id 4 :method "node.deleteInkBlock"
+                                     :params (:nodeId ,nid :fileName "victim.svgz"))))))
+                (should (= (plist-get (plist-get r4 :error) :code) -32602))
+                (should (file-exists-p victim-svgz)))
+              ;; 4. Legitimate sketch inside img-dir is deleted cleanly
+              (let ((r5 (car (org-writenotes-test--rpc
+                              proc `(:jsonrpc "2.0" :id 5 :method "node.deleteInkBlock"
+                                     :params (:nodeId ,nid :fileName "valid.svgz"))))))
+                (should (plist-get r5 :result))
+                (should-not (file-exists-p valid-svgz))))))
+      (when-let* ((buf (find-buffer-visiting org-file)))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (delete-directory root t))))
+
+(ert-deftest org-writenotes-test-ink-commit-and-delta-validation ()
+  "Non-.svgz `ink.commit' filenames and unsafe `ink.delta' XML fragments return -32602."
+  (org-writenotes-test--with-client proc
+    (dolist (bad-name '("notes.org" "sketch.svg" "" "../../evil.svgz"))
+      (let ((reply (car (org-writenotes-test--rpc
+                         proc `(:jsonrpc "2.0" :id 1 :method "ink.commit"
+                                :params (:fileName ,bad-name :svgzBase64 "eA=="))))))
+        (should (= (plist-get (plist-get reply :error) :code) -32602))))
+    (dolist (bad-xml '("<script>alert(1)</script>"
+                       "<!DOCTYPE svg><path d=\"M0 0\"/>"
+                       "<path d=\"M0 0\"/><path d=\"M1 1\"/>"
+                       "<path d=\"M0 0\"><foreignObject/></path>"
+                       "<path xlink:href=\"file:///etc/passwd\" d=\"M0 0\"/>"
+                       "<path href=\"http://evil\" d=\"M0 0\"/>"))
+      (let ((reply (car (org-writenotes-test--rpc
+                         proc `(:jsonrpc "2.0" :id 2 :method "ink.delta"
+                                :params (:fileName "ok.svgz" :pathXml ,bad-xml))))))
+        (should (= (plist-get (plist-get reply :error) :code) -32602))))
+    (let ((ok-reply (car (org-writenotes-test--rpc
+                          proc '(:jsonrpc "2.0" :id 3 :method "ink.delta"
+                                 :params (:fileName "ok.svgz"
+                                          :pathXml "<path id=\"s1\" d=\"M 0 0 L 5 5\"/>"))))))
+      (should (plist-get (plist-get ok-reply :result) :ok)))))
+
+(ert-deftest org-writenotes-test-non-loopback-token-enforcement-and-csprng ()
+  "Non-loopback hosts always enforce session tokens; CSPRNG tokens are 64 hex chars."
+  (let ((tok (org-writenotes--generate-token)))
+    (should (= (length tok) 64))
+    (should (string-match-p "\\`[0-9a-f]\\{64\\}\\'" tok)))
+  ;; Loopback with require-session-token nil allows empty token
+  (let ((org-writenotes-host "127.0.0.1")
+        (org-writenotes-require-session-token nil)
+        (org-writenotes--session-token "tok-secret")
+        (c1 (make-pipe-process :name "wn-tok-local" :noquery t)))
+    (unwind-protect
+        (let ((r (car (org-writenotes-test--rpc
+                       c1 '(:jsonrpc "2.0" :id 1 :method "session.hello"
+                            :params (:clientName "Local"))))))
+          (should (plist-get r :result))
+          (should (process-get c1 :authed)))
+      (delete-process c1)))
+  ;; Non-loopback host (0.0.0.0 or Tailscale IP) ALWAYS enforces token even if require-session-token is nil
+  (dolist (bind-host '("0.0.0.0" "100.88.1.9"))
+    (let ((org-writenotes-host bind-host)
+          (org-writenotes-require-session-token nil)
+          (org-writenotes--session-token "tok-secret-256")
+          (c2 (make-pipe-process :name "wn-tok-lan" :noquery t)))
+      (unwind-protect
+          (progn
+            (let ((bad (car (org-writenotes-test--rpc
+                             c2 '(:jsonrpc "2.0" :id 2 :method "session.hello"
+                                  :params (:clientName "LAN" :token "wrong"))))))
+              (should (= (plist-get (plist-get bad :error) :code) -32001))
+              (should-not (process-get c2 :authed)))
+            (let ((good (car (org-writenotes-test--rpc
+                              c2 '(:jsonrpc "2.0" :id 3 :method "session.hello"
+                                   :params (:clientName "LAN" :token "tok-secret-256"))))))
+              (should (plist-get good :result))
+              (should (process-get c2 :authed))))
+        (delete-process c2)))))
+
+(ert-deftest org-writenotes-test-loopback-tcp-peer-exempt-on-non-loopback-bind ()
+  "Loopback TCP peers (e.g. adb reverse) skip tokens on 0.0.0.0 unless required."
+  (let* ((srv-client nil)
+         (srv (make-network-process
+               :name "wn-loopback-srv" :server t :host "0.0.0.0" :service 0
+               :family 'ipv4 :noquery t
+               :log (lambda (_server client _msg) (setq srv-client client))))
+         (port (cadr (process-contact srv)))
+         (cli (make-network-process
+               :name "wn-loopback-cli" :host "127.0.0.1" :service port
+               :family 'ipv4 :noquery t)))
+    (unwind-protect
+        (progn
+          (accept-process-output nil 0.05)
+          (should (processp srv-client))
+          (let ((org-writenotes-host "0.0.0.0")
+                (org-writenotes-require-session-token nil)
+                (org-writenotes--session-token "tok-secret-256"))
+            (should-not (org-writenotes--token-required-p srv-client))
+            (let ((r (car (org-writenotes-test--rpc
+                           srv-client '(:jsonrpc "2.0" :id 1 :method "session.hello"
+                                        :params (:clientName "ADB"))))))
+              (should (plist-get r :result))
+              (should (process-get srv-client :authed))
+              (should (process-get srv-client :authed-without-token))))
+          (let ((org-writenotes-host "0.0.0.0")
+                (org-writenotes-require-session-token t)
+                (org-writenotes--session-token "tok-secret-256"))
+            (should (org-writenotes--token-required-p srv-client))))
+      (when (process-live-p cli) (delete-process cli))
+      (when (process-live-p srv-client) (delete-process srv-client))
+      (when (process-live-p srv) (delete-process srv)))))
+
+(ert-deftest org-writenotes-test-loopback-peer-exempted-on-wildcard-bind ()
+  "Loopback TCP peers (e.g. via adb reverse) work without a token on 0.0.0.0."
+  (let* ((org-writenotes-host "0.0.0.0")
+         (org-writenotes-require-session-token nil)
+         (org-writenotes--session-token "tok-secret-256")
+         (srv (make-network-process :name "wn-loopback-srv" :server t
+                                    :host "0.0.0.0" :service 0
+                                    :family 'ipv4 :noquery t))
+         (port (cadr (process-contact srv)))
+         (cli (make-network-process :name "wn-loopback-cli"
+                                    :host "127.0.0.1" :service port
+                                    :noquery t)))
+    (unwind-protect
+        (progn
+          (accept-process-output nil 0.05)
+          (should (org-writenotes--loopback-peer-p cli))
+          (should-not (org-writenotes--token-required-p cli))
+          (let ((r (car (org-writenotes-test--rpc
+                         cli '(:jsonrpc "2.0" :id 1 :method "session.hello"
+                               :params (:clientName "ADB"))))))
+            (should (plist-get r :result))
+            (should (process-get cli :authed))
+            (should (process-get cli :authed-without-token)))
+          (let ((org-writenotes-require-session-token t))
+            (should (org-writenotes--token-required-p cli))))
+      (delete-process cli)
+      (delete-process srv))))
+
+(ert-deftest org-writenotes-test-quit-returns-cancelled-rpc-error ()
+  "Pressing C-g (`quit') during RPC execution returns -32002 `Cancelled in Emacs'."
+  (let ((org-file (make-temp-file "org-wn-quit-" nil ".org"
+                                  "* Code\n#+BEGIN_SRC emacs-lisp\n(+ 1 2)\n#+END_SRC\n")))
+    (unwind-protect
+        (org-writenotes-test--with-client proc
+          (cl-letf (((symbol-function 'org-babel-execute-src-block)
+                     (lambda (&rest _) (signal 'quit nil))))
+            (let* ((nid (format "file:%s::line:1" org-file))
+                   (reply (car (org-writenotes-test--rpc
+                                proc `(:jsonrpc "2.0" :id 99 :method "node.executeCodeBlock"
+                                       :params (:nodeId ,nid :startLine 2)))))
+                   (err (plist-get reply :error)))
+              (should err)
+              (should (= (plist-get err :code) -32002))
+              (should (equal (plist-get err :message) "Cancelled in Emacs")))))
+      (when-let* ((buf (find-buffer-visiting org-file)))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (delete-file org-file))))
+
+(ert-deftest org-writenotes-test-gpg-age-archive-node-ids ()
+  "Client nodeIds accept `.org.gpg', `.org.age', and `.org_archive' files."
+  (let ((dir (make-temp-file "org-wn-ext-" t)))
+    (unwind-protect
+        (let ((file-name-handler-alist nil))
+          (dolist (ext '(".org.gpg" ".org.age" ".org_archive"))
+            (let ((f (expand-file-name (concat "encrypted" ext) dir)))
+              (with-temp-file f
+                (insert "* Secret Heading\n:PROPERTIES:\n:ID: sec-id-1\n:END:\nBody.\n"))
+              (org-writenotes-test--with-client proc
+                (let* ((nid (format "file:%s::id:sec-id-1" f))
+                       (reply (car (org-writenotes-test--rpc
+                                    proc `(:jsonrpc "2.0" :id 1 :method "node.get"
+                                           :params (:nodeId ,nid)))))
+                       (res (plist-get reply :result)))
+                  (should res)
+                  (should (equal (plist-get (plist-get res :header) :title)
+                                 "Secret Heading"))))
+              (when-let* ((buf (find-buffer-visiting f)))
+                (with-current-buffer buf (set-buffer-modified-p nil))
+                (kill-buffer buf)))))
+      (delete-directory dir t))))
+
+(ert-deftest org-writenotes-test-insert-paragraph-and-checklist-and-ink-get-and-gallery ()
+  "Verify `node.insertParagraph', `node.insertChecklist', `ink.get', and `sketch.listGallery' omitBytes/ocrText."
+  (let* ((dir (make-temp-file "org-wn-blocks-" t))
+         (org-file (expand-file-name "doc.org" dir))
+         (img-dir (expand-file-name "writenotes" dir))
+         (svgz-path (expand-file-name "gal.svgz" img-dir)))
+    (unwind-protect
+        (progn
+          (make-directory img-dir t)
+          (org-writenotes--create-blank-svgz svgz-path 1000 500 40 40)
+          (with-current-buffer (find-file-noselect org-file)
+            (org-mode)
+            (insert "* Parent Heading\n"
+                    ":PROPERTIES:\n:ID: blk-ins-1\n:END:\n"
+                    "[[file:./writenotes/gal.svgz]]\n"
+                    ":WRITENOTES_OCR:\nRecognized Gallery Text\n:END:\n"
+                    "** Child Subheading\n"
+                    "Child body.\n")
+            (basic-save-buffer))
+          (let ((nid (format "file:%s::id:blk-ins-1" org-file))
+                (org-writenotes--active-node-id (format "file:%s::id:blk-ins-1" org-file)))
+            (org-writenotes-test--with-client proc
+              ;; 1. Insert paragraph at end of parent body (before Child Subheading)
+              (let* ((r1 (car (org-writenotes-test--rpc
+                               proc `(:jsonrpc "2.0" :id 10 :method "node.insertParagraph"
+                                      :params (:nodeId ,nid :text "Inserted paragraph text.")))))
+                     (snap1 (plist-get r1 :result))
+                     (blks1 (append (plist-get snap1 :blocks) nil)))
+                (should (cl-some (lambda (b)
+                                   (and (equal (plist-get b :type) "paragraph")
+                                        (equal (plist-get b :text) "Inserted paragraph text.")))
+                                 blks1))
+                (should (= (length (plist-get snap1 :subheadings)) 1)))
+              ;; 2. Insert checklist
+              (let* ((r2 (car (org-writenotes-test--rpc
+                               proc `(:jsonrpc "2.0" :id 11 :method "node.insertChecklist"
+                                      :params (:nodeId ,nid :text "Inserted checklist task")))))
+                     (snap2 (plist-get r2 :result))
+                     (blks2 (append (plist-get snap2 :blocks) nil))
+                     (chk (cl-find-if (lambda (b) (equal (plist-get b :type) "checklist")) blks2)))
+                (should chk)
+                (should (equal (plist-get (aref (plist-get chk :items) 0) :text)
+                               "Inserted checklist task")))
+              ;; 3. ink.get returns metadata + base64 + etag, and rejects path traversal
+              (let* ((r3 (car (org-writenotes-test--rpc
+                               proc `(:jsonrpc "2.0" :id 12 :method "ink.get"
+                                      :params (:nodeId ,nid :fileName "gal.svgz")))))
+                     (ink (plist-get r3 :result)))
+                (should (equal (plist-get ink :fileName) "gal.svgz"))
+                (should (= (plist-get ink :width) 1000))
+                (should (= (plist-get ink :height) 500))
+                (should (stringp (plist-get ink :etag)))
+                (should (> (length (plist-get ink :svgzBase64)) 10)))
+              (let ((r3-bad (car (org-writenotes-test--rpc
+                                  proc `(:jsonrpc "2.0" :id 13 :method "ink.get"
+                                         :params (:nodeId ,nid :fileName "../doc.org"))))))
+                (should (= (plist-get (plist-get r3-bad :error) :code) -32602)))
+              ;; 4. sketch.listGallery with omitBytes=t omits svgzBase64 ("") and includes ocrText
+              (let* ((r4 (car (org-writenotes-test--rpc
+                               proc '(:jsonrpc "2.0" :id 14 :method "sketch.listGallery"
+                                      :params (:omitBytes t)))))
+                     (sketches (append (plist-get (plist-get r4 :result) :sketches) nil))
+                     (item (car sketches)))
+                (should item)
+                (should (equal (plist-get item :fileName) "gal.svgz"))
+                (should (equal (plist-get item :svgzBase64) ""))
+                (should (equal (plist-get item :ocrText) "Recognized Gallery Text"))))))
+      (when-let* ((buf (find-buffer-visiting org-file)))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest org-writenotes-test-recognize-svg-rpc-and-warm-daemon ()
+  "`ink.recognizeSvg' returns -32003 when absent and reuses the warm `--serve' daemon when installed."
+  (org-writenotes-test--with-client proc
+    ;; 1. Missing venv -> -32003
+    (let* ((org-writenotes-ocr-python "/nonexistent/venv/python")
+           (reply (car (org-writenotes-test--rpc
+                        proc '(:jsonrpc "2.0" :id 1 :method "ink.recognizeSvg"
+                               :params (:svgXml "<svg/>")))))
+           (err (plist-get reply :error)))
+      (should (= (plist-get err :code) -32003))
+      (should (equal (plist-get err :message) "Local TrOCR helper is not installed")))
+    ;; 2. Mock `--serve' Python daemon stays alive across multiple requests
+    (when-let* ((py (executable-find "python3")))
+      (let* ((dir (make-temp-file "org-wn-daemon-" t))
+             (mock-script (expand-file-name "mock_serve.py" dir)))
+        (unwind-protect
+            (progn
+              (with-temp-file mock-script
+                (insert "import json, sys\n"
+                        "assert '--serve' in sys.argv\n"
+                        "n = 0\n"
+                        "for line in sys.stdin:\n"
+                        "    req = json.loads(line)\n"
+                        "    n += 1\n"
+                        "    sys.stdout.write(json.dumps({'lines': [f'line-{n}', 'ok']}) + '\\n')\n"
+                        "    sys.stdout.flush()\n"))
+              (let ((org-writenotes-ocr-python py)
+                    (org-writenotes-ocr-script mock-script)
+                    (org-writenotes-ocr-daemon-idle-timeout 900))
+                (let* ((r1 (car (org-writenotes-test--rpc
+                                 proc '(:jsonrpc "2.0" :id 2 :method "ink.recognizeSvg"
+                                        :params (:svgXml "<svg/>")))))
+                       (res1 (plist-get r1 :result))
+                       (pid1 (process-id org-writenotes--ocr-daemon-proc))
+                       (r2 (car (org-writenotes-test--rpc
+                                 proc '(:jsonrpc "2.0" :id 3 :method "ink.recognizeSvg"
+                                        :params (:svgzBase64 "PHN2Zy8+")))))
+                       (res2 (plist-get r2 :result))
+                       (pid2 (process-id org-writenotes--ocr-daemon-proc)))
+                  (should (equal (plist-get res1 :text) "line-1\nok"))
+                  (should (equal (append (plist-get res1 :lines) nil) '("line-1" "ok")))
+                  (should (equal (plist-get res2 :text) "line-2\nok"))
+                  ;; Same warm daemon PID served both requests!
+                  (should (equal pid1 pid2))
+                  (org-writenotes--ocr-daemon-stop-if-idle)
+                  (should-not org-writenotes--ocr-daemon-proc))))
+          (org-writenotes--ocr-shutdown)
+          (delete-directory dir t))))))
+
 (provide 'org-writenotes-test)
 ;;; org-writenotes-test.el ends here
