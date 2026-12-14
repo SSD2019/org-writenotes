@@ -201,6 +201,7 @@ returns the result plist.  Add methods with
   "Network filter for WebSocket handshake and frame decoding on PROC.
 CHUNK is the newly received data.  Incoming chunks are queued until the
 current frame is complete, so large frames are joined once, not per chunk."
+  (process-put proc :last-rx (float-time))
   (let* ((chunk (org-writenotes--unibyte chunk))
          (pending (process-get proc :recv-chunks))
          (total (+ (or (process-get proc :recv-len) 0) (length chunk)))
@@ -338,31 +339,134 @@ Any incomplete remainder stays queued."
     (setq org-writenotes--clients (delq proc org-writenotes--clients))
     (message "[Org-WriteNotes] Tablet disconnected.")))
 
+(defcustom org-writenotes-adb-timeout 15
+  "Seconds to wait for a single `adb reverse' run before killing it.
+A hung adb (for example, a client/server version mismatch) would otherwise
+block every later attempt.  Set to nil to disable the timeout."
+  :type '(choice integer (const nil))
+  :group 'org-writenotes)
+
+(defvar org-writenotes--adb-timeout-streak 0
+  "Number of consecutive `adb reverse' runs killed for exceeding the timeout.
+Reset to 0 when a run exits on its own.")
+
+(defun org-writenotes--adb-timeout-active-p ()
+  "Return non-nil when `org-writenotes-adb-timeout' is a positive integer."
+  (and (integerp org-writenotes-adb-timeout)
+       (> org-writenotes-adb-timeout 0)))
+
+(defun org-writenotes--adb-proc-stale-p (proc)
+  "Return non-nil when live PROC has outlived `org-writenotes-adb-timeout'.
+A process with no recorded start time (e.g. one started before this code
+was loaded) counts as stale, since nothing else would ever kill it."
+  (and (org-writenotes--adb-timeout-active-p)
+       (let ((started (process-get proc :org-writenotes-start)))
+         (or (null started)
+             (> (float-time (time-since started)) org-writenotes-adb-timeout)))))
+
+(defun org-writenotes--adb-reverse-timed-out (proc)
+  "Kill PROC, the `adb reverse' run that exceeded its timeout.
+The process sentinel reports the timeout."
+  (when (process-live-p proc)
+    (process-put proc :org-writenotes-timed-out t)
+    (delete-process proc)))
+
+(defun org-writenotes--adb-reverse-sentinel (proc _event)
+  "Clean up after the `adb reverse' run PROC and report its outcome."
+  (when (memq (process-status proc) '(exit signal))
+    (let ((timer (process-get proc :org-writenotes-timer)))
+      (when (timerp timer) (cancel-timer timer)))
+    (let ((verbose (process-get proc :org-writenotes-verbose)))
+      (cond
+       ((process-get proc :org-writenotes-timed-out)
+        (setq org-writenotes--adb-timeout-streak
+              (1+ org-writenotes--adb-timeout-streak))
+        ;; The watchdog retries every few seconds; only report the first
+        ;; timeout of a streak unless the user asked for feedback.
+        (when (or verbose (= org-writenotes--adb-timeout-streak 1))
+          (message "[Org-WriteNotes] `adb reverse' hung for %d s and was killed; retrying.  \
+If this repeats, the adb server may be stuck: try `adb kill-server'."
+                   org-writenotes-adb-timeout)))
+       (t
+        (setq org-writenotes--adb-timeout-streak 0)
+        (when verbose
+          (if (and (eq (process-status proc) 'exit)
+                   (= (process-exit-status proc) 0))
+              (message "[Org-WriteNotes] ADB USB tunnel ready on localhost:%d!"
+                       org-writenotes-port)
+            (message "[Org-WriteNotes] Server running on port %d; `adb reverse' failed \
+(%s %s; no authorized USB device?).  Will keep retrying."
+                     org-writenotes-port (process-status proc)
+                     (process-exit-status proc)))))))))
+
 (defun org-writenotes--ensure-adb-reverse-async (&optional verbose)
   "Asynchronously run `adb reverse tcp:PORT tcp:PORT' without blocking Emacs.
+A run that hangs is killed after `org-writenotes-adb-timeout' seconds, so
+the next call (for example, the watchdog tick) can retry.
 When VERBOSE is non-nil, report the outcome."
+  (let ((old org-writenotes--adb-proc))
+    (when (and old (process-live-p old) (org-writenotes--adb-proc-stale-p old))
+      (org-writenotes--adb-reverse-timed-out old)))
   (when (and org-writenotes-adb-executable
              (not (and org-writenotes--adb-proc
                        (process-live-p org-writenotes--adb-proc))))
     (let ((port-spec (format "tcp:%d" org-writenotes-port)))
-      (condition-case nil
-          (setq org-writenotes--adb-proc
-                (make-process
-                 :name "org-writenotes-adb-reverse"
-                 :command (list org-writenotes-adb-executable "reverse" port-spec port-spec)
-                 :noquery t
-                 :sentinel
-                 (lambda (proc _event)
-                   (when (and verbose (eq (process-status proc) 'exit))
-                     (if (= (process-exit-status proc) 0)
-                         (message "[Org-WriteNotes] ADB USB tunnel ready on localhost:%d!"
-                                  org-writenotes-port)
-                       (message "[Org-WriteNotes] Server running on port %d (waiting for USB ADB device...)"
-                                org-writenotes-port))))))
-        (error nil)))))
+      (condition-case err
+          (let ((proc
+                 (make-process
+                  :name "org-writenotes-adb-reverse"
+                  :command (list org-writenotes-adb-executable "reverse" port-spec port-spec)
+                  :noquery t
+                  :sentinel #'org-writenotes--adb-reverse-sentinel)))
+            (process-put proc :org-writenotes-start (current-time))
+            (process-put proc :org-writenotes-verbose verbose)
+            (when (org-writenotes--adb-timeout-active-p)
+              (process-put proc :org-writenotes-timer
+                           (run-with-timer org-writenotes-adb-timeout nil
+                                           #'org-writenotes--adb-reverse-timed-out
+                                           proc)))
+            (setq org-writenotes--adb-proc proc))
+        (error
+         (when verbose
+           (message "[Org-WriteNotes] Could not run adb (%s): %s"
+                    org-writenotes-adb-executable (error-message-string err))))))))
+
+(defcustom org-writenotes-client-idle-timeout 45
+  "Seconds without any data from a tablet before its connection is dropped.
+After half this time the server sends a WebSocket ping, which a live client
+answers with a pong.  A dead `adb reverse' tunnel can leave a socket open
+that never delivers data; dropping it lets the watchdog rebuild the tunnel.
+Checked on each `org-writenotes-adb-watchdog-interval' tick.  Set to nil to
+disable."
+  :type '(choice integer (const nil))
+  :group 'org-writenotes)
+
+(defun org-writenotes--reap-idle-clients ()
+  "Ping quiet clients; drop those idle past the client idle timeout.
+See `org-writenotes-client-idle-timeout'."
+  (when (and (integerp org-writenotes-client-idle-timeout)
+             (> org-writenotes-client-idle-timeout 0))
+    (let ((now (float-time)))
+      (dolist (proc org-writenotes--clients)
+        (when (and (process-live-p proc) (process-get proc :ws-upgraded))
+          (unless (process-get proc :last-rx)
+            (process-put proc :last-rx now))
+          (let ((idle (- now (process-get proc :last-rx))))
+            (cond
+             ((> idle org-writenotes-client-idle-timeout)
+              (message "[Org-WriteNotes] %s sent nothing for %d s; dropping it."
+                       (process-name proc) (round idle))
+              (setq org-writenotes--clients (delq proc org-writenotes--clients))
+              (delete-process proc))
+             ((> idle (/ org-writenotes-client-idle-timeout 2.0))
+              ;; Unmasked, empty ping frame (FIN + opcode 9).
+              (ignore-errors
+                (process-send-string proc (unibyte-string #x89 0)))))))))))
 
 (defun org-writenotes--adb-watchdog-tick ()
-  "Keep `adb reverse' active while the server is up and no client is connected."
+  "Keep `adb reverse' active while the server is up and no client is connected.
+Drops clients that stopped responding first, so a dead tunnel is rebuilt."
+  (org-writenotes--reap-idle-clients)
   (setq org-writenotes--clients
         (cl-remove-if-not #'process-live-p org-writenotes--clients))
   (when (and org-writenotes--server-proc
