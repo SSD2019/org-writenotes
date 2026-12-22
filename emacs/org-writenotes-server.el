@@ -133,6 +133,40 @@ returns the result plist.  Add methods with
   "Make JSON-RPC METHOD call HANDLER, replacing any existing handler."
   (setf (alist-get method org-writenotes-rpc-methods nil nil #'equal) handler))
 
+(defconst org-writenotes--applied-mutations-max 500
+  "How many recent mutation ids to remember.")
+
+(defvar org-writenotes--applied-mutations nil
+  "Alist of recently applied `mutationId's, newest first.
+Each value is the id of the node the mutation returned, or the result
+itself when it was not a node.")
+
+(defun org-writenotes--call-handler-once (handler params)
+  "Call HANDLER with PARAMS, unless their `mutationId' was already applied.
+A client resends an edit when the connection drops before the reply
+arrives.  Such a repeat changes nothing and returns the node as it is now."
+  (let* ((mutation-id (and (listp params) (alist-get 'mutationId params)))
+         (seen (and (stringp mutation-id)
+                    (assoc mutation-id org-writenotes--applied-mutations))))
+    (cond
+     ((and seen (stringp (cdr seen)))
+      (org-writenotes--handle-node-get `((nodeId . ,(cdr seen)))))
+     (seen (cdr seen))
+     (t
+      (let ((result (funcall handler params)))
+        (when (stringp mutation-id)
+          (push (cons mutation-id
+                      (or (and (listp result) (plist-member result :blocks)
+                               (plist-get result :nodeId))
+                          result))
+                org-writenotes--applied-mutations)
+          (when (> (length org-writenotes--applied-mutations)
+                   org-writenotes--applied-mutations-max)
+            (setcdr (nthcdr (1- org-writenotes--applied-mutations-max)
+                            org-writenotes--applied-mutations)
+                    nil)))
+        result)))))
+
 (defun org-writenotes--dispatch-rpc (proc msg-text)
   "Handle an incoming JSON-RPC 2.0 request MSG-TEXT from client PROC."
   (let ((org-writenotes--in-rpc-client proc)
@@ -160,7 +194,7 @@ returns the result plist.  Add methods with
                   (unless handler
                     (org-writenotes--rpc-error org-writenotes-rpc-method-not-found
                                                "Unknown JSON-RPC method: %s" method))
-                  (funcall handler params)))
+                  (org-writenotes--call-handler-once handler params)))
           (when id
             (org-writenotes--ws-send-json
              proc

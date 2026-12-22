@@ -90,8 +90,7 @@
   (let* ((node-id (alist-get 'nodeId params))
          (line-num (or (alist-get 'line params) 1))
          (new-state (alist-get 'state params))
-         (loc (org-writenotes--locate-node node-id))
-         (checkbox-re "^\\(\\s-*[-+*]\\s-+\\[\\)\\([ Xx-]\\)\\(\\]\\s-+.*\\)$"))
+         (loc (org-writenotes--locate-node node-id)))
     (unless loc
       (error "Node not found: %s" node-id))
     (org-writenotes--with-node loc
@@ -99,54 +98,49 @@
       (let* ((beg (point))
              (sub-end (save-excursion (org-end-of-subtree t t) (point)))
              (body-end (org-writenotes--body-end-pos beg sub-end)))
-        (goto-char (point-min))
-        (forward-line (1- line-num))
-        ;; If line numbers shifted (e.g. due to drawer insertion), search within node body
-        (unless (and (>= (point) beg) (< (point) body-end) (looking-at checkbox-re))
-          (let ((best-pos nil)
-                (best-dist most-positive-fixnum))
-            (save-excursion
-              (goto-char beg)
-              (while (re-search-forward checkbox-re body-end t)
-                (let* ((cand-pos (match-beginning 0))
-                       (cand-line (line-number-at-pos cand-pos))
-                       (dist (abs (- cand-line line-num))))
-                  (when (< dist best-dist)
-                    (setq best-dist dist
-                          best-pos cand-pos)))))
-            (when best-pos
-              (goto-char best-pos))))
-        (when (looking-at checkbox-re)
+        (when (org-writenotes--locate-checklist-line
+               beg body-end line-num (alist-get 'itemText params))
           (let ((box-char (cond
                            ((equal new-state "checked") "X")
                            ((equal new-state "partial") "-")
                            (t " "))))
-            (replace-match box-char t t nil 2))
+            (replace-match box-char t t nil 4))
           (org-update-checkbox-count-maybe)))
       (goto-char (cdr loc))
       (org-writenotes--node-id-at-point t)
       (save-buffer)
       (org-writenotes--parse-subtree-at-point))))
 
-(defun org-writenotes--locate-checklist-line (beg body-end line-num)
-  "Locate the checklist item line near LINE-NUM within BEG..BODY-END."
-  (let ((checkbox-re "^\\(\\s-*\\)\\([-+*]\\)\\(\\s-+\\[\\)\\([ Xx-]\\)\\(\\]\\s-+\\)\\(.*\\)$"))
+(defun org-writenotes--locate-checklist-line (beg body-end line-num &optional item-text)
+  "Locate the checklist item line near LINE-NUM within BEG..BODY-END.
+With ITEM-TEXT, only an item with exactly that text matches, and it is an
+error if there is none: the client's line numbers can be out of date, and
+the item that now stands on LINE-NUM may be a different one."
+  (let* ((checkbox-re "^\\(\\s-*\\)\\([-+*]\\)\\(\\s-+\\[\\)\\([ Xx-]\\)\\(\\]\\s-+\\)\\(.*\\)$")
+         (wanted (and (stringp item-text) (string-trim item-text)))
+         (matches-p (lambda ()
+                      (or (null wanted)
+                          (equal wanted (string-trim (match-string-no-properties 6)))))))
     (goto-char (point-min))
     (forward-line (1- line-num))
-    (unless (and (>= (point) beg) (< (point) body-end) (looking-at checkbox-re))
+    (unless (and (>= (point) beg) (< (point) body-end) (looking-at checkbox-re)
+                 (funcall matches-p))
       (let ((best-pos nil)
             (best-dist most-positive-fixnum))
         (save-excursion
           (goto-char beg)
           (while (re-search-forward checkbox-re body-end t)
             (let* ((cand-pos (match-beginning 0))
-                   (cand-line (line-number-at-pos cand-pos))
-                   (dist (abs (- cand-line line-num))))
-              (when (< dist best-dist)
+                   (matched (funcall matches-p))
+                   (dist (abs (- (line-number-at-pos cand-pos) line-num))))
+              (when (and matched (< dist best-dist))
                 (setq best-dist dist
                       best-pos cand-pos)))))
-        (when best-pos
-          (goto-char best-pos))))
+        (cond
+         (best-pos (goto-char best-pos))
+         (wanted
+          (org-writenotes--rpc-invalid-params
+           "Checklist item not found: %s" wanted)))))
     (looking-at checkbox-re)))
 
 (defun org-writenotes--handle-update-checklist-item (params)
@@ -168,7 +162,8 @@ Supports:
       (let* ((beg (point))
              (sub-end (save-excursion (org-end-of-subtree t t) (point)))
              (body-end (org-writenotes--body-end-pos beg sub-end)))
-        (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
+        (when (org-writenotes--locate-checklist-line
+               beg body-end (or line-num 1) (alist-get 'itemText params))
           (when new-state
             (let ((box-char (cond
                              ((equal new-state "checked") "X")
@@ -208,7 +203,8 @@ Supports:
       (let* ((beg (point))
              (sub-end (save-excursion (org-end-of-subtree t t) (point)))
              (body-end (org-writenotes--body-end-pos beg sub-end)))
-        (when (org-writenotes--locate-checklist-line beg body-end (or line-num 1))
+        (when (org-writenotes--locate-checklist-line
+               beg body-end (or line-num 1) (alist-get 'itemText params))
           (delete-region (line-beginning-position)
                          (min (point-max) (1+ (line-end-position))))
           (org-update-checkbox-count-maybe)))

@@ -221,6 +221,108 @@
       (delete-process a)
       (delete-process b))))
 
+;;; Edits from a tablet with stale line numbers, resends, and open conflicts
+
+(defmacro org-writenotes-test--with-list-node (nid file &rest body)
+  "Run BODY with NID naming a node with three checklist items in FILE."
+  (declare (indent 2))
+  `(org-writenotes-test--with-dir d
+     (let* ((,file (expand-file-name "a.org" d))
+            (,nid (format "file:%s::id:N1" ,file))
+            (make-backup-files nil))
+       (with-temp-file ,file
+         (insert "* Shop\n:PROPERTIES:\n:ID: N1\n:END:\n- [ ] milk\n- [ ] eggs\n- [ ] bread\n"))
+       (unwind-protect (progn ,@body)
+         (when-let* ((buf (find-buffer-visiting ,file)))
+           (with-current-buffer buf (set-buffer-modified-p nil))
+           (kill-buffer buf))))))
+
+(defun org-writenotes-test--items (file)
+  "Return the checklist lines of FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (cl-remove-if-not (lambda (l) (string-prefix-p "- [" l))
+                      (split-string (buffer-string) "\n"))))
+
+(ert-deftest org-writenotes-extras-stale-line-hits-named-item ()
+  "A stale line number changes the item the tablet named, not its neighbour."
+  (org-writenotes-test--with-list-node nid file
+    (org-writenotes--handle-delete-checklist-item
+     `((nodeId . ,nid) (line . 5) (itemText . "milk")))
+    (org-writenotes--handle-toggle-checkbox
+     `((nodeId . ,nid) (line . 6) (state . "checked") (itemText . "eggs")))
+    (should (equal (org-writenotes-test--items file) '("- [X] eggs" "- [ ] bread")))
+    (org-writenotes--handle-update-checklist-item
+     `((nodeId . ,nid) (line . 9) (text . "rye") (itemText . "bread")))
+    (should (equal (org-writenotes-test--items file) '("- [X] eggs" "- [ ] rye")))
+    (should-error (org-writenotes--handle-delete-checklist-item
+                   `((nodeId . ,nid) (line . 5) (itemText . "milk"))))
+    (should (equal (org-writenotes-test--items file) '("- [X] eggs" "- [ ] rye")))))
+
+(ert-deftest org-writenotes-extras-resent-mutation-applies-once ()
+  "An edit resent with the same `mutationId' is applied once."
+  (org-writenotes-test--with-list-node nid file
+    (let ((org-writenotes--applied-mutations nil)
+          (params `((nodeId . ,nid) (text . "jam") (mutationId . "m1"))))
+      (dotimes (_ 2)
+        (let ((res (org-writenotes--call-handler-once
+                    #'org-writenotes--handle-add-checklist-item params)))
+          (should (plist-member res :blocks))))
+      (should (= 1 (cl-count "- [ ] jam" (org-writenotes-test--items file)
+                             :test #'equal)))
+      ;; A failed edit is not remembered, so it can be retried.
+      (should-error (org-writenotes--call-handler-once
+                     (lambda (_) (error "Disk full")) '((mutationId . "m2"))))
+      (should-not (assoc "m2" org-writenotes--applied-mutations)))))
+
+(ert-deftest org-writenotes-extras-open-conflict-keeps-emacs-version ()
+  "Commits during an open conflict update the tablet's copy only."
+  (org-writenotes-test--with-dir d
+    (let ((f (expand-file-name "s.svgz" d)))
+      (cl-letf (((symbol-function 'org-writenotes--resolve-sketch-path) (lambda (_) f))
+                ((symbol-function 'org-writenotes--resolve-image-dir) (lambda (_) d))
+                ((symbol-function 'org-writenotes--refresh-inline-image) #'ignore)
+                ((symbol-function 'org-writenotes--locate-node) (lambda (_) nil)))
+        (org-writenotes--write-raw-bytes f "emacs")
+        (cl-flet ((commit (bytes base &optional copy)
+                    (org-writenotes--handle-ink-commit
+                     `((nodeId . "n") (fileName . "s.svgz") (strictEtag . t)
+                       (svgzBase64 . ,(base64-encode-string bytes))
+                       ,@(and base `((baseEtag . ,base)))
+                       ,@(and copy `((conflictFile . ,copy)))))))
+          (let* ((first (commit "t1" "stale"))
+                 (copy (file-name-nondirectory (plist-get first :savedPath)))
+                 (second (commit "t1+t2" (plist-get first :etag) copy)))
+            (should (plist-get second :conflict))
+            (should (equal (org-writenotes--read-raw-bytes f) "emacs"))
+            (should (equal (org-writenotes--read-raw-bytes (expand-file-name copy d))
+                           "t1+t2"))
+            (should (= 1 (length (org-writenotes--conflict-copies f))))
+            ;; Resolved elsewhere: later ink starts a new copy.
+            (delete-file (expand-file-name copy d))
+            (should (plist-get (commit "t3" (plist-get first :etag) copy) :conflict))
+            (should (equal (org-writenotes--read-raw-bytes f) "emacs"))))))))
+
+(ert-deftest org-writenotes-extras-strict-etag-rejects-late-older-commit ()
+  "With `strictEtag', an older drawing arriving late does not win."
+  (org-writenotes-test--with-dir d
+    (let* ((f (expand-file-name "s.svgz" d))
+           (org-writenotes--in-rpc-client
+            (make-pipe-process :name "wn-fake" :noquery t))
+           (base (secure-hash 'sha1 "v0")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'org-writenotes--resolve-sketch-path) (lambda (_) f))
+                    ((symbol-function 'org-writenotes--resolve-image-dir) (lambda (_) d))
+                    ((symbol-function 'org-writenotes--refresh-inline-image) #'ignore)
+                    ((symbol-function 'org-writenotes--locate-node) (lambda (_) nil)))
+            (org-writenotes--write-raw-bytes f "v0")
+            (dolist (v '("newer" "older"))
+              (org-writenotes--handle-ink-commit
+               `((nodeId . "n") (fileName . "s.svgz") (strictEtag . t)
+                 (baseEtag . ,base) (svgzBase64 . ,(base64-encode-string v)))))
+            (should (equal (org-writenotes--read-raw-bytes f) "newer")))
+        (delete-process org-writenotes--in-rpc-client)))))
+
 (provide 'org-writenotes-extras-test)
 ;;; org-writenotes-extras-test.el ends here
 

@@ -171,13 +171,14 @@ All node mutation RPCs return the updated `OrgNodeSnapshot` and broadcast `emacs
 - **`node.insertChecklist`** *(capability `node.insertChecklist`)*
   - Params: `{ "nodeId": "...", "afterLine": 151, "text": "First checklist item" }` (inserts `- [ ] <text>` after `afterLine` or at end of heading body before child subheadings)
 - **`node.toggleCheckbox`**
-  - Params: `{ "nodeId": "...", "line": 147, "state": "checked" | "partial" | "unchecked" }`
+  - Params: `{ "nodeId": "...", "line": 147, "state": "checked" | "partial" | "unchecked", "itemText": "optional" }`
+  - `itemText` *(capability `checklist.itemText`)*: the item's current text. The item nearest `line` with exactly that text is used; if there is none the call fails with `-32602` and changes nothing. Send it for toggle, update and delete, since line numbers may be out of date.
 - **`node.addChecklistItem`**
   - Params: `{ "nodeId": "...", "afterLine": 149, "text": "Verify librsvg inline refresh" }`
 - **`node.updateChecklistItem`**
-  - Params: `{ "nodeId": "...", "line": 147, "text": "...", "state": "checked", "action": "indent" | "outdent" | "moveUp" | "moveDown" }`
+  - Params: `{ "nodeId": "...", "line": 147, "text": "...", "state": "checked", "action": "indent" | "outdent" | "moveUp" | "moveDown", "itemText": "optional" }`
 - **`node.deleteChecklistItem`**
-  - Params: `{ "nodeId": "...", "line": 149 }`
+  - Params: `{ "nodeId": "...", "line": 149, "itemText": "optional" }`
 - **`node.updateTableCell`**
   - Params: `{ "nodeId": "...", "startLine": 160, "row": 1, "col": 1, "value": "Updated" }`
 - **`node.executeCodeBlock`**
@@ -189,6 +190,8 @@ All node mutation RPCs return the updated `OrgNodeSnapshot` and broadcast `emacs
 - **`node.flagFlashcard`**
   - Params: `{ "nodeId": "...", "flagged": true | false }` (sets `:drill:` tag on when `true`, off when `false`, or toggles when `flagged` is omitted)
   - Result: `{ "success": true, "flagged": true, "nodeId": "...", "tag": "drill" }`
+
+**Resending edits** *(capability `mutation.dedupe`)*: any `node.*` edit may carry a unique `mutationId` string. If the connection drops before the reply, resend it with the same id: the server applies it once and answers a repeat with the node as it is now. The server remembers the last 500 ids until Emacs exits.
 
 ### 3.3 Ink Canvas, Gallery, OCR & Audio RPCs
 All sketch filenames must be bare `.svgz` names confined to `org-writenotes-image-dir` (or the Org file's directory for existing links).
@@ -210,7 +213,9 @@ All sketch filenames must be bare `.svgz` names confined to `org-writenotes-imag
   - Params: `{ "nodeId": "...", "x": 100, "y": 200 }`
   - Result: `{ "ok": true }`
 - **`ink.commit`** *(capabilities `ink.commit.etag`, `ink.commit.dedupe`)*
-  - Params: `{ "nodeId": "...", "fileName": "sketch.svgz", "baseEtag": "optional", "svgzBase64": "H4sI...", "ocrText": "optional" }`
+  - Params: `{ "nodeId": "...", "fileName": "sketch.svgz", "baseEtag": "optional", "svgzBase64": "H4sI...", "ocrText": "optional", "strictEtag": true, "conflictFile": "optional" }`
+  - `strictEtag` *(capability `ink.commit.strictEtag`)*: report a conflict whenever `baseEtag` differs from the file, even if the server already pushed the newer version to this client.
+  - `conflictFile` *(capability `ink.commit.conflictFile`)*: the basename of the `savedPath` returned by an earlier conflicting commit. While that conflict is unresolved the commit updates this copy, leaves the sketch itself alone, and again returns `"conflict": true`. If the copy is gone, a new conflict copy is made unless the bytes equal the sketch.
   - Result: `{ "savedPath": "/.../sketch.svgz", "bytesWritten": 6412, "etag": "...", "unchanged": false, "conflict": false }`
 - **`ink.history` / `ink.revert`** *(capabilities `ink.history`, `ink.revert`)*
   - `ink.history` Params: `{ "nodeId": "...", "fileName": "sketch.svgz" }` → `{ "snapshots": ["sketch.svgz.20261102T153000123"] }`

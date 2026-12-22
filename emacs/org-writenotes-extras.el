@@ -30,7 +30,9 @@
 (defconst org-writenotes--capabilities
   ["ink.commit.etag" "ink.commit.dedupe" "ink.history" "ink.revert"
    "ink.resolveConflict" "auth.ratelimit" "ink.get" "ink.recognizeSvg"
-   "ink.saveAudio" "node.insertParagraph" "node.insertChecklist"]
+   "ink.saveAudio" "node.insertParagraph" "node.insertChecklist"
+   "mutation.dedupe" "checklist.itemText" "ink.commit.strictEtag"
+   "ink.commit.conflictFile"]
   "Capabilities advertised to clients in `session.hello'.")
 
 (defcustom org-writenotes-max-auth-failures 5
@@ -262,16 +264,32 @@ PARAMS is the RPC parameter alist."
          (proc org-writenotes--in-rpc-client)
          (pushed-etag (and (processp proc) bare
                            (let ((ht (process-get proc 'pushed-etags)))
-                             (and (hash-table-p ht) (gethash bare ht))))))
+                             (and (hash-table-p ht) (gethash bare ht)))))
+         ;; A client that tracks etags exactly asks not to be excused for a version
+         ;; it was sent but may not have shown.
+         (strict (org-writenotes--json-truthy-p (alist-get 'strictEtag params)))
+         (open-conflict (alist-get 'conflictFile params))
+         (open-copy (and abs (stringp open-conflict)
+                         (cl-find (file-name-nondirectory open-conflict)
+                                  (org-writenotes--conflict-copies abs)
+                                  :key #'file-name-nondirectory :test #'equal))))
     (cond
      ((null abs) (funcall orig params))
+     ;; The client is still drawing on an unresolved conflict: update its own copy and
+     ;; leave the Emacs version alone until the user picks one.
+     (open-copy
+      (org-writenotes--write-raw-bytes open-copy new-bytes)
+      `(:savedPath ,open-copy :conflict t :etag ,disk-etag
+        :bytesWritten ,(length new-bytes)))
      ;; A5: identical bytes -> no-op (OCR drawer still updated by orig if text given)
      ((and disk-etag (equal disk-etag new-etag) (not (alist-get 'ocrText params)))
       `(:savedPath ,abs :bytesWritten 0 :etag ,new-etag :unchanged t))
      ;; A3: file changed since the client last saw it (and we haven't pushed disk-etag live) -> keep both copies
-     ((and (stringp base-etag) disk-etag
-           (not (equal base-etag disk-etag))
-           (not (equal pushed-etag disk-etag)))
+     ((and disk-etag
+           (or (stringp open-conflict)  ; its copy was resolved elsewhere meanwhile
+               (and (stringp base-etag)
+                    (not (equal base-etag disk-etag))
+                    (or strict (not (equal pushed-etag disk-etag))))))
       (let ((conflict (format "%s.conflict-%s.svgz" (file-name-sans-extension abs)
                               (format-time-string "%Y%m%dT%H%M%S-%3N"))))
         (org-writenotes--write-raw-bytes conflict new-bytes)
