@@ -150,6 +150,8 @@ Requirements: **GNU Emacs 28.1+** (built with `librsvg` and `zlib` support) and 
 ```elisp
 (add-to-list 'load-path "/path/to/org-writenotes/emacs")
 (require 'org-writenotes)
+;; After updating, reload every module without restarting Emacs:
+;;   M-x load-file RET /path/to/org-writenotes/emacs/org-writenotes.el
 
 ;; Store all .svgz sketches in a single common folder (relative to the .org file or global)
 (setq org-writenotes-image-dir "./writenotes")

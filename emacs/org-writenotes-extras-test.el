@@ -620,4 +620,24 @@
           (set-buffer-modified-p nil)
           (kill-buffer))))))
 
-
+(ert-deftest org-writenotes-extras-load-file-reloads-every-module ()
+  "Loading the main file again picks up changes in every module."
+  (let ((org-writenotes-auto-start nil)
+        (functions '(org-writenotes--json-truthy-p
+                     org-writenotes--current-theme-payload
+                     org-writenotes--read-raw-bytes
+                     org-writenotes--parse-subtree-at-point
+                     org-writenotes--ws-frame-needed
+                     org-writenotes--ocr-shutdown
+                     org-writenotes--handle-toggle-checkbox
+                     org-writenotes--call-handler-once
+                     org-writenotes--conflict-copies))
+        (main (locate-library "org-writenotes.el")))
+    (dolist (fn functions)
+      (should (fboundp fn))
+      (fset fn #'ignore))
+    (load-file main)
+    (dolist (fn functions)
+      (should-not (eq (symbol-function fn) #'ignore)))
+    (should (advice-member-p #'org-writenotes--ink-commit-around
+                             'org-writenotes--handle-ink-commit))))

@@ -29,6 +29,13 @@
                                       buffer-file-name))))
     (when dir (add-to-list 'load-path dir))))
 
+;; `require' skips modules that are already loaded, so loading this file again
+;; (e.g. with `load-file' after an update) has to reload them itself.
+(when (featurep 'org-writenotes)
+  (let ((load-prefer-newer t))
+    (dolist (module '(core theme svgz parse ws ocr handlers server))
+      (load (format "org-writenotes-%s" module) nil t))))
+
 (require 'org-writenotes-core)
 (require 'org-writenotes-theme)
 (require 'org-writenotes-svgz)
@@ -667,5 +674,8 @@ For `after-change-functions'."
 (provide 'org-writenotes)
 
 ;; Extended roadmap features (docs/roadmap-extended.md), loaded via advice.
-(require 'org-writenotes-extras nil t)
+(if (featurep 'org-writenotes-extras)
+    (let ((load-prefer-newer t))
+      (load "org-writenotes-extras" nil t))
+  (require 'org-writenotes-extras nil t))
 ;;; org-writenotes.el ends here
